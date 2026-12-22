@@ -201,7 +201,7 @@ fn mapped(fake: &Fake) -> MappedDevice<Fake> {
     // SAFETY: as above, no real RM allocation is submitted.
     let subdevice = unsafe { client.allocate(device, abi::NV20_SUBDEVICE_0, &mut [0; 4]) }.unwrap();
     MappedDevice {
-        pci_id: None,
+        pci_id: Some(0x2b85_10de),
         client,
         device_handle: device,
         subdevice_handle: subdevice,
@@ -271,14 +271,14 @@ fn slot_masks_and_domain_ids_are_distinct_and_signed_units_are_exact() {
         snapshot.domains[0].offsets,
         Some(Offsets {
             frequency_khz: -123_456,
-            msvdd_request_uv: 20_123
+            msvdd_request_uv: Some(20_123)
         })
     );
     assert_eq!(
         snapshot.domains[1].offsets,
         Some(Offsets {
             frequency_khz: 100_000,
-            msvdd_request_uv: -5_000
+            msvdd_request_uv: Some(-5_000)
         })
     );
     assert!(matches!(

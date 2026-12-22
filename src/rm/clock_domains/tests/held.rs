@@ -173,12 +173,17 @@ fn preview_subprocess() {
                         obs.snapshot.pci_id = Some(0x2d19_10de);
                     }
                     let plan = obs.snapshot.live_plan(offset)?;
-                    Ok(describe(&obs, plan))
+                    describe(&obs, plan, || {
+                        if case == "6" && calls.get() == 1 {
+                            return Err("unrecognized SET implementation".into());
+                        }
+                        Ok(())
+                    })
                 })
             });
             assert_eq!(
                 result.is_ok(),
-                matches!(case.as_str(), "0" | "-1000" | "1000" | "5")
+                matches!(case.as_str(), "0" | "-1000" | "1000")
             );
         });
         assert_eq!(calls.get(), 2);
@@ -187,6 +192,7 @@ fn preview_subprocess() {
     }
     for (offset, expected) in [
         ("0", "no change"),
+        ("6", "write unavailable: unrecognized SET implementation"),
         ("5", "read-only for this device (PCI 10de:2d19)"),
         ("-1000", "xbar offset: -1000MHz (dry run)"),
         ("1000", "power limit: 90% (517W)"),
@@ -247,7 +253,16 @@ fn ordinary_offset_info_only_reads_configuration() {
         }
         assert_eq!(
             read_offsets(&device),
-            valid.then_some([Some((-1250, 20123)), Some((100000, -5000))])
+            valid.then_some([
+                Some(Offsets {
+                    frequency_khz: -1250,
+                    msvdd_request_uv: Some(20123)
+                }),
+                Some(Offsets {
+                    frequency_khz: 100000,
+                    msvdd_request_uv: Some(-5000)
+                })
+            ])
         );
         device.client.close().unwrap();
         assert_eq!(
@@ -337,14 +352,16 @@ fn sys_uses_its_own_range_and_sparse_slot() {
 #[test]
 fn info_and_advanced_select_the_same_rail_by_pci_id() {
     for (pci_id, expected) in [
-        (0x2d05_10de, [-3000, 4000]),
-        (0x2f04_10de, [-3000, 4000]),
-        (0x2c09_10de, [20123, -5000]),
-        (0x2c05_10de, [20123, -5000]),
+        (None, [None, None]),
+        (Some(0x2d19_10de), [None, None]),
+        (Some(0x2d05_10de), [Some(-3000), Some(4000)]),
+        (Some(0x2f04_10de), [Some(-3000), Some(4000)]),
+        (Some(0x2c09_10de), [Some(20123), Some(-5000)]),
+        (Some(0x2c05_10de), [Some(20123), Some(-5000)]),
     ] {
         let fake = live_fixture();
         let mut device = mapped(&fake);
-        device.pci_id = Some(pci_id);
+        device.pci_id = pci_id;
         for (slot, uv) in [(5, -3000i32), (31, 4000)] {
             put_u32(
                 &mut fake.0.borrow_mut().control,
@@ -352,17 +369,22 @@ fn info_and_advanced_select_the_same_rail_by_pci_id() {
                 uv as u32,
             );
         }
-        assert_eq!(
-            read_offsets(&device),
-            Some([Some((-123456, expected[0])), Some((100000, expected[1]))])
-        );
+        let offsets = [0, 1].map(|i| {
+            Some(Offsets {
+                frequency_khz: [-123456, 100000][i],
+                msvdd_request_uv: expected[i],
+            })
+        });
+        assert_eq!(read_offsets(&device), Some(offsets));
         let advanced = inspect(&device, ReadProfile::R620Candidate).unwrap();
-        let requests: Vec<_> = advanced
-            .domains
-            .iter()
-            .map(|d| d.offsets.as_ref().unwrap().msvdd_request_uv)
-            .collect();
-        assert_eq!(requests, expected);
+        assert_eq!(
+            advanced
+                .domains
+                .iter()
+                .map(|d| d.offsets)
+                .collect::<Vec<_>>(),
+            offsets
+        );
         device.client.close().unwrap();
     }
 }

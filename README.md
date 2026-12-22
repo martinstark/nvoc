@@ -167,7 +167,8 @@ sudo nvoc reset                        # Leave XBAR and SYS alone
 Use `--xbar-msvdd-offset` and `--sys-msvdd-offset` for signed voltage
 requests in mV. Writes support desktop RTX 5060, 5060 Ti, 5070, 5070 Ti,
 5080 and 5090 with the [expected layout](docs/rm-xbar-direct.md#voltage-requests).
-Other configurations stay read-only for voltage.
+Other configurations stay read-only for voltage. Unknown rails appear as
+`n/a` or JSON `null`.
 
 Only the RTX 5090 was tested with nvoc at ±5 mV. Both RTX 5070 rail
 mappings are inferred from board designs. The ±50 mV software limit
@@ -181,7 +182,8 @@ sudo nvoc --experimental --sys-msvdd-offset 0  # Clear SYS request only
 `reset --experimental` clears supported voltage requests too. Plain
 `reset` leaves experimental settings unchanged.
 
-Check ranges with `--dry-run` after driver updates. Mixed commands check
+Check ranges with `--dry-run` after driver updates. Known write blockers
+return a nonzero exit status. Mixed commands check
 experimental offsets first, then apply ordinary settings before the clock
 group. Ordinary settings can remain applied if the group write fails.
 Experimental reset attempts ordinary resets even if the group fails.

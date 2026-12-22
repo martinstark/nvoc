@@ -8,41 +8,38 @@ use super::{
 pub(crate) fn offsets(device: Selected<'_>, requested: Request) -> Result<String, String> {
     let observation = read_live(device).map_err(|error| error.to_string())?;
     let plan = observation.snapshot.live_plan(requested)?;
-    let blocked = plan.blocker.is_some();
-    let description = describe(&observation, plan);
-    if blocked {
-        return Ok(description);
-    }
-    let status = match super::held::setter::live::assess(
-        observation.snapshot.profile,
-        &observation.driver,
-        device,
-    ) {
-        Ok(_) => match device.tuning() {
-            Ok(_) => "SET implementation recognized, write access untested".into(),
-            Err(reason) => format!("write unavailable: {reason}"),
-        },
-        Err(reason) => format!("write unavailable: {reason}"),
-    };
-    Ok(format!("{description}\nexperimental: {status}"))
+    describe(&observation, plan, || {
+        super::held::setter::live::assess(
+            observation.snapshot.profile,
+            &observation.driver,
+            device,
+        )?;
+        device.tuning()?;
+        Ok(())
+    })
 }
 
 pub(super) fn describe(
     observation: &LiveObservation,
     plan: super::clock_domains::direct::Plan,
-) -> String {
-    let snapshot = &observation.snapshot;
-
+    check_write: impl FnOnce() -> Result<(), String>,
+) -> Result<String, String> {
     let mut lines = plan.preview;
-
     lines.push(format!(
         "layout {:?}, driver {}",
-        snapshot.profile, observation.driver
+        observation.snapshot.profile, observation.driver
     ));
-    if let Some(reason) = plan.blocker {
-        lines.push(format!("write unavailable: {reason}"));
+    let result = match plan.blocker {
+        Some(reason) => Err(reason),
+        None => check_write(),
+    };
+    match result {
+        Err(reason) => Err(format!("{}\nwrite unavailable: {reason}", lines.join("\n"))),
+        Ok(()) => {
+            lines.push("experimental: SET implementation recognized, write access untested".into());
+            Ok(lines.join("\n"))
+        }
     }
-    lines.join("\n")
 }
 
 pub(crate) fn verify_reset(
