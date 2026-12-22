@@ -24,6 +24,8 @@ pub enum NvmlError {
     Uninitialized,
     /// Invalid argument passed to NVML function
     InvalidArgument,
+    /// A successful query returned malformed data.
+    InvalidResponse,
     /// Operation not supported by this device
     NotSupported,
     /// Insufficient permissions to perform operation
@@ -120,6 +122,7 @@ impl NvmlError {
         match self {
             Self::Uninitialized => "nvml not initialized",
             Self::InvalidArgument => "invalid argument",
+            Self::InvalidResponse => "invalid response from nvml",
             Self::NotSupported => "not supported by this gpu",
             Self::NoPermission => "not root, did you forget sudo?",
             Self::AlreadyInitialized => "nvml already initialized",

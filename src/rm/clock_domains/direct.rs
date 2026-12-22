@@ -1,0 +1,238 @@
+//! Absolute XBAR and SYS requests on the current GPU control group.
+use super::*;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Request {
+    Set {
+        xbar_mhz: Option<i32>,
+        sys_mhz: Option<i32>,
+        xbar_mv: Option<i32>,
+        sys_mv: Option<i32>,
+    },
+    Reset,
+}
+
+// See docs/rm-xbar-direct.md for voltage mapping evidence. Keep the
+// frequency path independent of the narrower voltage mapping evidence.
+#[derive(Clone, Copy, Default)]
+pub(in crate::rm) struct VoltageSupport([bool; 2]);
+
+impl VoltageSupport {
+    #[cfg(test)]
+    pub(in crate::rm) fn simulated(xbar: bool, sys: bool) -> Self {
+        Self([xbar, sys])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Field {
+    Frequency,
+    Msvdd,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Patch {
+    id: u8,
+    field: Field,
+    at: usize,
+    raw: i32,
+}
+
+#[derive(Debug)]
+pub(crate) struct Plan {
+    pub(in crate::rm) image: [u8; CONTROL_SIZE],
+    targets: Vec<Patch>,
+    pub report: Vec<String>,
+    pub(in crate::rm) preview: Vec<String>,
+    pub(in crate::rm) blocker: Option<String>,
+}
+
+impl Plan {
+    pub(in crate::rm) fn verify_reset(
+        &self,
+        snapshot: &Snapshot<ControlLayout>,
+    ) -> Result<(), String> {
+        let now = snapshot.live_plan(Request::Reset)?.writable()?;
+        if now.image != snapshot.raw_control() || now.targets != self.targets {
+            return Err("experimental offsets changed after ordinary reset".into());
+        }
+        Ok(())
+    }
+
+    pub(in crate::rm) fn writable(self) -> Result<Self, String> {
+        if let Some(reason) = self.blocker {
+            Err(reason)
+        } else {
+            Ok(self)
+        }
+    }
+}
+
+impl Snapshot<ControlLayout> {
+    pub(in crate::rm) fn live_plan(&self, request: Request) -> Result<Plan, String> {
+        // Model evidence and the wire layout are independent requirements.
+        // Never try another rail if the driver rejects this one.
+        let expected_layout = self.profile == ControlLayout::V35
+            && self.domain_mask == 0x1ff
+            && self
+                .domains
+                .iter()
+                .map(|d| d.id)
+                .eq([0, 1, 4, 2, 20, 19, 21, 6, 3].map(Some));
+        let mapped = msvdd_field(self.pci_id).is_some();
+        let mut plan = self.plan(request, VoltageSupport([mapped && expected_layout; 2]))?;
+        if let Some(message) = &mut plan.blocker {
+            match self.pci_id {
+                Some(_) if mapped => message.push_str(" (unexpected domain layout)"),
+                Some(id) => {
+                    message.push_str(&format!(" (PCI {:04x}:{:04x})", id & 0xffff, id >> 16));
+                    if id & 0xffff == 0x10de {
+                        message.push_str(
+                            "\nknow the correct MSVDD rail? report it at nvoc github issues",
+                        );
+                    }
+                }
+                None => message.push_str(" (PCI device ID unavailable)"),
+            }
+        }
+        Ok(plan)
+    }
+
+    pub(in crate::rm) fn plan(
+        &self,
+        request: Request,
+        support: VoltageSupport,
+    ) -> Result<Plan, String> {
+        let mut plan = Plan {
+            image: self
+                .raw_control()
+                .try_into()
+                .map_err(|_| "invalid control size")?,
+            targets: vec![],
+            report: vec![],
+            preview: vec![],
+            blocker: None,
+        };
+
+        let mut read_only = Vec::new();
+        for ((id, name), qualified) in [(1, "xbar"), (2, "sys")].into_iter().zip(support.0) {
+            let (freq, voltage) = match request {
+                Request::Reset => (Some(0), qualified.then_some(0)),
+                Request::Set {
+                    xbar_mhz,
+                    sys_mhz,
+                    xbar_mv,
+                    sys_mv,
+                } => {
+                    if id == 1 {
+                        (xbar_mhz, xbar_mv)
+                    } else {
+                        (sys_mhz, sys_mv)
+                    }
+                }
+            };
+            if freq.is_none() && voltage.is_none() {
+                continue;
+            }
+            let Some(domain) = self.domains.iter().find(|d| d.id == Some(id)) else {
+                if matches!(request, Request::Reset) {
+                    continue;
+                }
+                return Err(format!("{} domain is missing", name.to_uppercase()));
+            };
+            let current = domain
+                .offsets
+                .as_ref()
+                .ok_or("offset encoding unavailable")?;
+            let base = CONTROL_HEADER + domain.slot as usize * CONTROL_STRIDE;
+            if matches!(request, Request::Reset) && !qualified && current.msvdd_request_uv != 0 {
+                let skipped = format!("{name} msvdd offset: unchanged (read-only)");
+                plan.preview.push(skipped.clone());
+                plan.report.push(skipped);
+            }
+            for (field, value) in [(Field::Frequency, freq), (Field::Msvdd, voltage)] {
+                let Some(value) = value else { continue };
+                let (label, unit, old, (min, max), source) = match field {
+                    Field::Frequency => (
+                        name.to_owned(),
+                        "MHz",
+                        current.frequency_khz,
+                        domain.offset_range_mhz.ok_or("driver range unavailable")?,
+                        "driver range",
+                    ),
+                    Field::Msvdd => (
+                        format!("{name} msvdd"),
+                        "mV",
+                        current.msvdd_request_uv,
+                        (-50, 50),
+                        "nvoc policy",
+                    ),
+                };
+                let raw = value
+                    .checked_mul(1000)
+                    .ok_or_else(|| format!("{label} conversion overflows i32"))?;
+                if !(min..=max).contains(&value) {
+                    return Err(format!(
+                        "{label} offset: {value:+}{unit} outside {source} {min:+}..{max:+}{unit}"
+                    ));
+                }
+                let at = match field {
+                    Field::Frequency => base + 12,
+                    Field::Msvdd if !qualified => {
+                        read_only.push(name);
+                        continue;
+                    }
+                    Field::Msvdd => {
+                        base + msvdd_field(self.pci_id).ok_or("missing voltage mapping")?
+                    }
+                };
+                let action = if old == raw {
+                    "no change"
+                } else {
+                    "change needed"
+                };
+                let line = format!("{label} offset: {value:+}{unit}");
+                plan.preview.push(format!("{line} (dry run)\n{label}: configured {:+}{unit}, {source} {min:+}..{max:+}{unit} ({action})", f64::from(old)/1000.0));
+                plan.report.push(line);
+                plan.targets.push(Patch { id, at, raw, field });
+                plan.image[at..at + 4].copy_from_slice(&raw.to_le_bytes());
+            }
+        }
+        if !read_only.is_empty() {
+            plan.blocker = Some(format!(
+                "{} msvdd offset is read-only for this device",
+                read_only.join("/")
+            ));
+            return Ok(plan);
+        }
+        if plan.targets.is_empty() {
+            return Err("no supported clock domains".into());
+        }
+        // Decode the result afresh and restore only authorized bytes in a
+        // comparison copy. A change to any neighboring field is fatal.
+        let (mask, mut domains) = decode_info(self.raw_info()).map_err(|e| e.to_string())?;
+        decode_control_for(mask, &mut domains, &plan.image, self.pci_id)
+            .map_err(|e| e.to_string())?;
+        let mut check = plan.image;
+        for &Patch { at, raw, id, field } in &plan.targets {
+            let actual = domains
+                .iter()
+                .find(|d| d.id == Some(id))
+                .and_then(|d| d.offsets.as_ref())
+                .ok_or("missing planned domain")?;
+            let value = if field == Field::Frequency {
+                actual.frequency_khz
+            } else {
+                actual.msvdd_request_uv
+            };
+            if value != raw {
+                return Err("incorrect planned offset".into());
+            }
+            check[at..at + 4].copy_from_slice(&self.raw_control()[at..at + 4]);
+        }
+        if check != self.raw_control() {
+            return Err("unrequested control bytes changed".into());
+        }
+        Ok(plan)
+    }
+}

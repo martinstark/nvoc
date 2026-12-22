@@ -1,0 +1,100 @@
+# Direct experimental XBAR and SYS changes
+
+## Driver changes
+
+Each request reads the current control group and offset range. No saved
+group is replayed. No background process runs.
+
+- A narrower range rejects requests outside it. Values are never clamped.
+- Invalid ranges, incompatible buffers or an invalid current offset block
+  group writes, including zero. Unreadable offsets appear as `n/a` in
+  `nvoc info` and `null` in JSON.
+- If only the write interface is unrecognized, reads can still work.
+  Dry runs report the write blocker.
+- `reset --experimental` zeros supported XBAR and SYS frequency and voltage
+  offsets, attempts all ordinary resets and rechecks the offsets.
+  Any failure returns a nonzero exit status.
+
+## Compatibility
+
+The [NVML check](../src/rm/probe/provenance/clock_abi.rs) compares mapped
+code with the installed file and checks the linked read/modify/write
+sequence. The library, reported driver and loaded module must agree.
+The [PCI ID and layout checks](#voltage-requests) apply
+only to MSVDD writes. Frequency offsets keep their existing checks.
+
+| RM operation | Command | Bytes |
+| --- | --- | --- |
+| GET_INFO | `0x20809019` | `0x3030` |
+| GET_CONTROL | `0x2080901b` | `0x83c` |
+| SET_CONTROL | `0x2080d01c` | `0x83c` |
+
+A compiler change can prevent recognition. A match alone cannot guarantee
+driver acceptance. The live RM layout and device checks must also pass.
+
+## Writes and locking
+
+Ordinary and experimental writes share a per-GPU lock under `/run/nvoc`.
+nvoc holds it through the entire operation,
+including both parts of experimental reset. A busy GPU receives no writes.
+Other tools can still race the final read and write.
+
+Mixed commands check the NVML changes before rebuilding the request.
+Only selected four-byte frequency and voltage fields change in the fresh group. nvoc
+verifies the full readback, graphics and memory offsets, and power limits.
+It cannot verify hidden settings or guarantee persistence after exit.
+
+`/run/nvoc/gpu-*.xbar.jsonl` records intent and outcome. A missing result
+leaves the outcome uncertain. Check `nvoc info` before retrying.
+
+## Voltage requests
+
+nvoc selects the XBAR and SYS voltage field by [desktop PCI ID](https://download.nvidia.com/XFree86/Linux-x86_64/620.85.02/README/supportedchips.html)
+and the available board evidence.
+All IDs below use vendor `10de`.
+
+| Desktop GPU | PCI device ID | Rail | Entry offset |
+| --- | --- | --- | --- |
+| RTX 5060 | `2d05`, `2f06` | 0 | +16 |
+| RTX 5060 Ti | `2d04` | 0 | +16 |
+| RTX 5070 (GB205) | `2f04` | 0 | +16 |
+| RTX 5070 (GB203) | `2c09` | 1 | +20 |
+| RTX 5070 Ti | `2c05` | 1 | +20 |
+| RTX 5080 | `2c02` | 1 | +20 |
+| RTX 5090 | `2b85` | 1 | +20 |
+
+The [RTX 5060 report](https://kovasky.me/blogs/blackwell_xbar_overclocking/#rail-index)
+describes XBAR rejecting rail 1 and accepting rail 0.
+Using the same rail for SYS is an assumption. Only the RTX 5090 has
+independent nvoc curve checks for both domains. Driver acceptance alone
+cannot establish the effect on a curve or physical voltage.
+
+For the GB205 RTX 5070, rail 0 is inferred from a [single-rail VBIOS](https://github.com/Panchovix/nvidia-vbios-vix-editor/blob/main/docs/extended-fields.md#single-rail-images-rtx-pro-6000-workstation-rtx-5060-ti-rtx-5070)
+and [PCB inspection](https://unikoshardware.com/2025/04/zotac_gaming_rtx-5070-solid-oc.html).
+The GB203 RTX 5070 retains rail 1 by analogy with the [RTX 5070 Ti](https://unikoshardware.com/2025/04/rog-strix-rtx-5070-ti-oc-review.html).
+Neither 5070 mapping has direct RM verification. Reset only clears the
+selected rail. A previous rail 1 request on GB205 will remain untouched.
+
+Voltage writes during apply or experimental reset require the v35 mask `0x1ff` with
+domain IDs `0,1,4,2,20,19,21,6,3` in slot order and the usual driver checks.
+No alternate rail is tried. Unknown models, including laptops, stay
+read-only for voltage. Their raw +20 readings may refer to another rail.
+
+## Hardware coverage
+
+On an RTX 5090 with driver 620.85.02, separate ±5 mV requests shifted
+all 127 points of the selected XBAR or SYS voltage curve. Reset restored
+the original curves. The combined test verified +100 MHz XBAR, +10 MHz SYS
+and both voltage requests alongside graphics, memory and power settings.
+Loaded clocks, stability and physical voltages remain unverified.
+
+## Information
+
+`nvoc info --json` includes `xbar_offset_mhz`, `sys_offset_mhz`,
+`xbar_msvdd_offset_mv` and `sys_msvdd_offset_mv`. Unavailable values are
+`null`. These fields describe configured requests.
+
+`info --advanced` additionally reports measured clocks and raw kHz and µV
+values on drivers 610.57.04, 615.78.08 and 620.85.02. The advanced
+`write_support` field describes the read-only diagnostic query. Use
+`--dry-run` to check the direct writer on your installed driver.

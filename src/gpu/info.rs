@@ -7,7 +7,7 @@ use crate::nvml::{
     device_get_uuid, NvmlClockType, NvmlDevice, Result,
 };
 
-/// Snapshot of all per-GPU info fields. `None` means the underlying NVML query failed
+/// Snapshot of all per-GPU info fields. `None` means the underlying query was unavailable
 /// (renders as `n/a` in human output and `null` in JSON).
 #[derive(Debug)]
 pub struct GpuInfoSnapshot {
@@ -18,6 +18,10 @@ pub struct GpuInfoSnapshot {
     pub gpu_offset_mhz: Option<i32>,
     pub mem_clock_mhz: Option<u32>,
     pub mem_offset_mhz: Option<i32>,
+    pub xbar_offset_mhz: Option<f64>,
+    pub sys_offset_mhz: Option<f64>,
+    pub xbar_msvdd_offset_mv: Option<f64>,
+    pub sys_msvdd_offset_mv: Option<f64>,
     pub temp_c: Option<u32>,
     pub power_w: Option<u32>,
     pub power_limit_w: Option<u32>,
@@ -27,7 +31,29 @@ pub struct GpuInfoSnapshot {
     pub power_max_w: Option<u32>,
 }
 
-/// Read all info fields from a device. The `name` field is required and bubbles up
+/// The CLI can reuse an advanced reading. Capture telemetry stays NVML-only.
+pub fn collect_info(
+    device: NvmlDevice,
+    index: u32,
+    advanced: bool,
+) -> Result<(GpuInfoSnapshot, Option<super::advanced::AdvancedInfo>)> {
+    let mut snap = collect_gpu_info(device, index)?;
+    let extra = advanced.then(|| super::advanced::collect(device));
+    let values = extra
+        .as_ref()
+        .and_then(super::advanced::AdvancedInfo::configured_offsets);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let values = values.or_else(|| crate::rm::configured_offsets(device));
+    if let Some([xbar, sys]) = values {
+        snap.xbar_offset_mhz = xbar.map(|v| f64::from(v.0) / 1000.0);
+        snap.sys_offset_mhz = sys.map(|v| f64::from(v.0) / 1000.0);
+        snap.xbar_msvdd_offset_mv = xbar.map(|v| f64::from(v.1) / 1000.0);
+        snap.sys_msvdd_offset_mv = sys.map(|v| f64::from(v.1) / 1000.0);
+    }
+    Ok((snap, extra))
+}
+
+/// Read NVML info fields from a device. The `name` field is required and bubbles up
 /// errors; everything else degrades to `None`.
 pub fn collect_gpu_info(device: NvmlDevice, index: u32) -> Result<GpuInfoSnapshot> {
     let name = device_get_name(device)?;
@@ -46,6 +72,10 @@ pub fn collect_gpu_info(device: NvmlDevice, index: u32) -> Result<GpuInfoSnapsho
         mem_offset_mhz: device_get_clock_offsets(device, NvmlClockType::Memory)
             .ok()
             .map(|o| o.clockOffsetMHz),
+        xbar_offset_mhz: None,
+        sys_offset_mhz: None,
+        xbar_msvdd_offset_mv: None,
+        sys_msvdd_offset_mv: None,
         temp_c: device_get_temperature(device).ok(),
         power_w: get_power_usage_watts(device).ok(),
         power_limit_w: power.as_ref().map(|p| p.limit_watts),
@@ -69,6 +99,10 @@ pub fn show_human(snap: &GpuInfoSnapshot) {
     show_field("gpu offset", "MHz", snap.gpu_offset_mhz);
     show_field("mem clock", "MHz", snap.mem_clock_mhz);
     show_field("mem offset", "MHz", snap.mem_offset_mhz);
+    show_field("xbar offset", "MHz", snap.xbar_offset_mhz);
+    show_field("sys offset", "MHz", snap.sys_offset_mhz);
+    show_field("xbar msvdd offset", "mV", snap.xbar_msvdd_offset_mv);
+    show_field("sys msvdd offset", "mV", snap.sys_msvdd_offset_mv);
     show_field("temp", "°C", snap.temp_c);
     show_field("power", "W", snap.power_w);
 
@@ -83,7 +117,30 @@ pub fn show_human(snap: &GpuInfoSnapshot) {
     }
 }
 
+#[cfg(test)]
 pub fn render_json(snap: &GpuInfoSnapshot) -> String {
+    render_json_fields(snap, "")
+}
+
+pub fn render_json_with_advanced(
+    snap: &GpuInfoSnapshot,
+    advanced: Option<&crate::gpu::advanced::AdvancedInfo>,
+) -> String {
+    let mut fields = format!(
+        r#","xbar_offset_mhz":{},"sys_offset_mhz":{},"xbar_msvdd_offset_mv":{},"sys_msvdd_offset_mv":{}"#,
+        json::opt_num(snap.xbar_offset_mhz),
+        json::opt_num(snap.sys_offset_mhz),
+        json::opt_num(snap.xbar_msvdd_offset_mv),
+        json::opt_num(snap.sys_msvdd_offset_mv)
+    );
+    if let Some(advanced) = advanced {
+        fields.push_str(",\"advanced\":");
+        fields.push_str(&advanced.render_json());
+    }
+    render_json_fields(snap, &fields)
+}
+
+fn render_json_fields(snap: &GpuInfoSnapshot, fields: &str) -> String {
     format!(
         concat!(
             "{{",
@@ -100,7 +157,7 @@ pub fn render_json(snap: &GpuInfoSnapshot) -> String {
             "\"power_limit_percent\":{plp},",
             "\"power_min_w\":{pmin},",
             "\"power_default_w\":{pdef},",
-            "\"power_max_w\":{pmax}",
+            "\"power_max_w\":{pmax}{fields}",
             "}}"
         ),
         idx = snap.index,
@@ -117,6 +174,7 @@ pub fn render_json(snap: &GpuInfoSnapshot) -> String {
         pmin = json::opt_num(snap.power_min_w),
         pdef = json::opt_num(snap.power_default_w),
         pmax = json::opt_num(snap.power_max_w),
+        fields = fields,
     )
 }
 
@@ -134,6 +192,31 @@ pub fn render_json_error(index: u32, name: &str, message: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ordinary_info_adds_configured_offsets_only_to_cli_json() {
+        let mut snapshot = full_snapshot(0);
+        for offset in [Some(-0.001), Some(0.0), Some(100.0), None] {
+            snapshot.xbar_offset_mhz = offset;
+            let info: serde_json::Value =
+                serde_json::from_str(&render_json_with_advanced(&snapshot, None)).unwrap();
+            assert!(info.get("advanced").is_none());
+            assert_eq!(info.get("xbar_offset_mhz").unwrap().as_f64(), offset);
+            for (key, value) in [
+                ("sys_offset_mhz", -1.25),
+                ("xbar_msvdd_offset_mv", 0.125),
+                ("sys_msvdd_offset_mv", -2.5),
+            ] {
+                assert_eq!(info[key], value);
+                assert!(!render_json(&snapshot).contains(key));
+                let empty: serde_json::Value =
+                    serde_json::from_str(&render_json_with_advanced(&empty_snapshot(0), None))
+                        .unwrap();
+                assert!(empty.get(key).unwrap().is_null());
+            }
+            assert!(!render_json(&snapshot).contains("xbar_offset_mhz"));
+        }
+    }
+
     fn full_snapshot(index: u32) -> GpuInfoSnapshot {
         GpuInfoSnapshot {
             index,
@@ -143,6 +226,10 @@ mod tests {
             gpu_offset_mhz: Some(856),
             mem_clock_mhz: Some(810),
             mem_offset_mhz: Some(2000),
+            xbar_offset_mhz: Some(100.0),
+            sys_offset_mhz: Some(-1.25),
+            xbar_msvdd_offset_mv: Some(0.125),
+            sys_msvdd_offset_mv: Some(-2.5),
             temp_c: Some(51),
             power_w: Some(39),
             power_limit_w: Some(600),
@@ -162,6 +249,10 @@ mod tests {
             gpu_offset_mhz: None,
             mem_clock_mhz: None,
             mem_offset_mhz: None,
+            xbar_offset_mhz: None,
+            sys_offset_mhz: None,
+            xbar_msvdd_offset_mv: None,
+            sys_msvdd_offset_mv: None,
             temp_c: None,
             power_w: None,
             power_limit_w: None,

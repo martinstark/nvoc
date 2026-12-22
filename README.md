@@ -52,6 +52,10 @@ sudo nvoc reset
 nvoc -c 200,2800 --dry-run
 ```
 
+On Linux x86_64, only one nvoc command can change settings on a GPU at a
+time. A busy GPU is skipped with an error. Other GPUs continue normally.
+Info and dry runs take no lock. Other tuning tools can still interfere.
+
 ### Options
 
 ```py
@@ -116,12 +120,16 @@ Power limits are percentages of the GPU's default power limit. `nvoc` does not e
 
 ```
 $ nvoc info
-driver: 595.71.05
+driver: 620.85.02
 gpu 0: NVIDIA GeForce RTX 5090
 gpu clock: 1080MHz
 gpu offset: 856MHz
 mem clock: 810MHz
 mem offset: 2000MHz
+xbar offset: 100MHz
+sys offset: 0MHz
+xbar msvdd offset: 0mV
+sys msvdd offset: 0mV
 temp: 52°C
 power: 28W
 power limit: 600W (104%)
@@ -132,6 +140,65 @@ power range: 400W-575W (600W hard limit)
 # JSON
 nvoc info --json
 ```
+
+Plain `nvoc info` shows configured XBAR and SYS offsets (MHz) and MSVDD
+requests (mV). No experimental flag or sudo is needed when device permissions
+allow. Unavailable values appear as `n/a` or JSON `null`. Use `--advanced`
+for measured clocks. Physical rail voltage is unavailable.
+
+### Experimental XBAR and SYS offsets
+
+> **Warning:** XBAR and SYS use a private NVIDIA interface. A driver update can
+> change what a field means without changing its size or location. Checks
+> may still pass and nvoc could change the wrong setting. Readback happens
+> after the write and cannot prevent it.
+
+Use `-x` / `--xbar-offset` and `--sys-offset` with `--experimental` on
+Linux x86_64. Offsets are absolute MHz. Omitted offsets stay unchanged.
+
+```bash
+nvoc --experimental -x 100 --sys-offset 10 --dry-run
+sudo nvoc --experimental -x 100        # Set XBAR only
+sudo nvoc --experimental --sys-offset 0 # Reset SYS only
+sudo nvoc reset --experimental         # Reset ordinary settings, XBAR and SYS
+sudo nvoc reset                        # Leave XBAR and SYS alone
+```
+
+Use `--xbar-msvdd-offset` and `--sys-msvdd-offset` for signed voltage
+requests in mV. Writes support desktop RTX 5060, 5060 Ti, 5070, 5070 Ti,
+5080 and 5090 with the [expected layout](docs/rm-xbar-direct.md#voltage-requests).
+Other configurations stay read-only for voltage.
+
+Only the RTX 5090 was tested with nvoc at ±5 mV. Both RTX 5070 rail
+mappings are inferred from board designs. The ±50 mV software limit
+carries no safety or stability guarantee.
+
+```bash
+nvoc --experimental --xbar-msvdd-offset 5 --dry-run
+sudo nvoc --experimental --sys-msvdd-offset 0  # Clear SYS request only
+```
+
+`reset --experimental` clears supported voltage requests too. Plain
+`reset` leaves experimental settings unchanged.
+
+Check ranges with `--dry-run` after driver updates. Mixed commands check
+experimental offsets first, then apply ordinary settings before the clock
+group. Ordinary settings can remain applied if the group write fails.
+Experimental reset attempts ordinary resets even if the group fails.
+See [compatibility and testing](docs/rm-xbar-direct.md).
+
+### Advanced information (experimental)
+
+```bash
+nvoc info --advanced
+nvoc info -d all --advanced --json
+```
+
+Shows offset ranges, configured requests and measured XBAR/SYS clocks on
+supported drivers. Queries are read-only. A failed advanced query leaves
+ordinary NVML info available.
+
+See [driver support and JSON fields](docs/rm-xbar-direct.md#information).
 
 ### List
 

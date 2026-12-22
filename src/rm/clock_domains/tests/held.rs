@@ -1,0 +1,368 @@
+use super::*;
+use crate::rm::{
+    held::{Environment, Probe},
+    lifecycle::ClockSample,
+    snapshot::model::HostContext,
+};
+use std::time::Duration;
+
+type Change = Box<dyn FnMut(usize, &mut Probe)>;
+
+struct Env {
+    identity: DeviceIdentity,
+    count: usize,
+    change: Change,
+    fail: Option<usize>,
+}
+
+impl Environment for Env {
+    fn probe(&mut self) -> Result<Probe, RmError> {
+        self.count += 1;
+        if self.fail == Some(self.count) {
+            return Err(RmError::Environment {
+                query: "synthetic environment",
+                source: io::Error::from_raw_os_error(libc::EIO),
+            });
+        }
+        let base = self.count as u64 * 100;
+        let mut probe = Probe {
+            pci_id: None,
+            driver: "615.78.08".into(),
+            identity: self.identity.clone(),
+            host: HostContext {
+                boot_id: "00000000-0000-0000-0000-000000000001".into(),
+                kernel_release: "test-kernel".into(),
+            },
+            clock: ClockSample {
+                before: Duration::from_nanos(base),
+                boot: Duration::from_nanos(base + 5),
+                after: Duration::from_nanos(base + 10),
+            },
+        };
+        (self.change)(self.count, &mut probe);
+        Ok(probe)
+    }
+}
+
+fn live_fixture() -> Fake {
+    let fake = Fake::new();
+    fake.0.borrow_mut().info[0] = 0xff;
+    fake.0.borrow_mut().control[0] = 0xff;
+    fake
+}
+
+#[test]
+fn experimental_layout_uses_live_bytes_and_keeps_observed_identity() {
+    for (driver, kernel, uuid) in [
+        ("615.78.08", "kernel-a", "GPU-a"),
+        ("999.22", "kernel-b", "GPU-b"),
+    ] {
+        let fake = live_fixture();
+        let mut device = mapped(&fake);
+        device.identity.uuid = uuid.into();
+        let env = Env {
+            identity: device.identity.clone(),
+            count: 0,
+            change: Box::new(move |_, probe| {
+                probe.driver = driver.into();
+                probe.host.kernel_release = kernel.into();
+            }),
+            fail: None,
+        };
+        let observed = crate::rm::held::read_live_with(env, |_| Ok(device)).unwrap();
+        assert_eq!(observed.driver, driver);
+
+        assert_eq!(observed.snapshot.identity.uuid, uuid);
+        assert_eq!(observed.snapshot.profile, ControlLayout::V35);
+        let mut expected = fake.0.borrow().control.clone();
+        let field = 0x3c + 5 * 0x40 + 12;
+        expected[field..field + 4].copy_from_slice(&100_000i32.to_le_bytes());
+        assert_eq!(
+            observed
+                .snapshot
+                .live_plan(direct::Request::Set {
+                    xbar_mhz: Some(100),
+                    sys_mhz: None,
+                    xbar_mv: None,
+                    sys_mv: None
+                })
+                .unwrap()
+                .image
+                .as_slice(),
+            expected
+        );
+        assert_eq!(fake.0.borrow().freed.len(), 3);
+    }
+}
+
+#[test]
+fn experimental_layout_rejects_unknown_or_ambiguous_groups_before_planning() {
+    for case in 0..7 {
+        let fake = live_fixture();
+        {
+            let mut state = fake.0.borrow_mut();
+            let xbar = 0x30 + 5 * 0x180;
+            match case {
+                0 => state.info[0] = 0,
+                1 => state.control[1] = 1,
+                2 => state.control[4] ^= 1,
+                3 => put_u32(&mut state.info, xbar + 4, 8),
+                4 => put_u32(&mut state.info, xbar + 4, 4),
+                5 => state.control[0x3c + 5 * 0x40 + 8] = 1,
+                _ => state.info[0x30 + 31 * 0x180] = 0x11,
+            }
+        }
+        let device = mapped(&fake);
+        if case == 3 {
+            assert!(inspect_live(&device).is_ok());
+        } else {
+            assert!(inspect_live(&device).is_err(), "case {case}");
+        }
+        device.client.close().unwrap();
+    }
+}
+
+#[test]
+fn preview_subprocess() {
+    const CASE: &str = "NVOC_PREVIEW_FIXTURE_CASE";
+    if let Ok(case) = std::env::var(CASE) {
+        use crate::rm::{
+            held::read_live_with, preview::describe, snapshot::store::RUNTIME_OPENS, Installed,
+        };
+        let mut args = vec![
+            "nvoc",
+            "--experimental",
+            "--dry-run",
+            "--xbar-offset",
+            &case,
+            "-d",
+            "all",
+        ];
+        if case == "5" {
+            args.extend(["--xbar-msvdd-offset", "5", "--sys-msvdd-offset", "-5"]);
+        }
+        if case == "1000" {
+            args.extend(["-c", "100,3000", "-o", "10", "-m", "-20", "-p", "90"]);
+        }
+        let config = crate::cli::Config::try_from_iter(args).unwrap();
+        let calls = Cell::new(0);
+        Installed::with_fixture(|owner| {
+            let result = crate::run_config(config, |spec, params| {
+                crate::gpu::experimental::preview_with(owner, spec, params, |device, offset| {
+                    let fake = live_fixture();
+                    calls.set(calls.get() + 1);
+                    // Both groups begin at zero. Inject a missing XBAR on only
+                    // the first GPU for one case and verify the second runs.
+                    put_u32(&mut fake.0.borrow_mut().control, 0x3c + 5 * 0x40 + 12, 0);
+                    if case == "1" && calls.get() == 1 {
+                        put_u32(&mut fake.0.borrow_mut().info, 0x30 + 5 * 0x180 + 4, 8);
+                    }
+                    let observed = read_live_with(device, |identity| {
+                        let mut mapped = mapped(&fake);
+                        mapped.identity = identity;
+                        Ok(mapped)
+                    });
+                    assert!(fake
+                        .0
+                        .borrow()
+                        .queries
+                        .iter()
+                        .all(|(cmd, _)| *cmd != crate::rm::held::setter::SET_CONTROL));
+                    let mut obs = observed.map_err(|e| e.to_string())?;
+                    if case == "5" && calls.get() == 1 {
+                        obs.snapshot.pci_id = Some(0x2d19_10de);
+                    }
+                    let plan = obs.snapshot.live_plan(offset)?;
+                    Ok(describe(&obs, plan))
+                })
+            });
+            assert_eq!(
+                result.is_ok(),
+                matches!(case.as_str(), "0" | "-1000" | "1000" | "5")
+            );
+        });
+        assert_eq!(calls.get(), 2);
+        assert_eq!(RUNTIME_OPENS.load(std::sync::atomic::Ordering::Relaxed), 0);
+        return;
+    }
+    for (offset, expected) in [
+        ("0", "no change"),
+        ("5", "read-only for this device (PCI 10de:2d19)"),
+        ("-1000", "xbar offset: -1000MHz (dry run)"),
+        ("1000", "power limit: 90% (517W)"),
+        ("1001", "outside driver range"),
+        ("2147483647", "overflows"),
+        ("1", "XBAR domain is missing"),
+    ] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rm::clock_domains::tests::held::preview_subprocess",
+                "--nocapture",
+            ])
+            .env(CASE, offset)
+            .output()
+            .unwrap();
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success() && log.contains(expected) && log.contains("gpu 1: Mock GPU"),
+            "{log}"
+        );
+        assert_eq!(
+            log.matches("nvoc github issues").count(),
+            usize::from(offset == "5"),
+            "{log}"
+        );
+        if offset == "1" {
+            assert!(log.contains("xbar offset: +1MHz (dry run)"), "{log}");
+        }
+        if offset == "1000" {
+            for legacy in [
+                "clocks: 100-3000MHz",
+                "xbar offset: +1000MHz (dry run)",
+                "gpu offset: +10MHz",
+                "mem offset: -20MHz",
+            ] {
+                assert!(log.contains(legacy), "{log}");
+            }
+        }
+    }
+}
+
+#[test]
+fn ordinary_offset_info_only_reads_configuration() {
+    for valid in [true, false] {
+        let fake = live_fixture();
+        let device = mapped(&fake);
+        {
+            let mut state = fake.0.borrow_mut();
+            put_u32(&mut state.control, 0x3c + 5 * 0x40 + 12, (-1250i32) as u32);
+            if !valid {
+                state.control[4] ^= 1;
+            }
+        }
+        assert_eq!(
+            read_offsets(&device),
+            valid.then_some([Some((-1250, 20123)), Some((100000, -5000))])
+        );
+        device.client.close().unwrap();
+        assert_eq!(
+            fake.0
+                .borrow()
+                .queries
+                .iter()
+                .map(|q| q.0)
+                .collect::<Vec<_>>(),
+            [GET_INFO, GET_CONTROL]
+        );
+    }
+}
+
+#[test]
+fn changed_xbar_range_rejects_stale_requests_and_invalid_current_values() {
+    let fake = live_fixture();
+    let device = mapped(&fake);
+    let max = 0x30 + 5 * 0x180 + 0x28;
+    let offset = 0x3c + 5 * 0x40 + 12;
+    put_u32(&mut fake.0.borrow_mut().info, max, 50);
+    let current = inspect_live(&device).unwrap();
+    let request = |mhz| {
+        current.plan(
+            direct::Request::Set {
+                xbar_mhz: Some(mhz),
+                sys_mhz: None,
+                xbar_mv: None,
+                sys_mv: None,
+            },
+            Default::default(),
+        )
+    };
+    assert!(request(100).unwrap_err().contains("-1000..+50MHz"));
+    assert_eq!(read_u32(&request(50).unwrap().image, offset), 50_000);
+    assert_eq!(read_u32(&request(0).unwrap().image, offset), 0);
+    put_u32(&mut fake.0.borrow_mut().control, offset, 100_000);
+    assert!(inspect_live(&device).is_err());
+    put_u32(&mut fake.0.borrow_mut().control, offset, 0);
+    put_u32(&mut fake.0.borrow_mut().info, max, u32::MAX);
+    assert!(inspect_live(&device).is_err());
+    device.client.close().unwrap();
+    assert!(fake
+        .0
+        .borrow()
+        .queries
+        .iter()
+        .all(|(cmd, _)| *cmd != crate::rm::held::setter::SET_CONTROL));
+}
+
+#[test]
+fn sys_uses_its_own_range_and_sparse_slot() {
+    let fake = live_fixture();
+    let device = mapped(&fake);
+    let at = 0x3c + 31 * 0x40 + 12;
+    let info = 0x30 + 31 * 0x180;
+    put_u32(&mut fake.0.borrow_mut().info, info + 0x28, 125);
+    let obs = inspect_live(&device).unwrap();
+    let request = |sys_mhz| direct::Request::Set {
+        xbar_mhz: Some(500),
+        sys_mhz,
+        xbar_mv: None,
+        sys_mv: None,
+    };
+    let plan = obs.plan(request(Some(125)), Default::default()).unwrap();
+    assert_eq!(read_u32(&plan.image, at), 125000);
+    assert_eq!(read_u32(&plan.image, at + 8) as i32, -5000);
+    assert!(obs.plan(request(Some(126)), Default::default()).is_err());
+    put_u32(&mut fake.0.borrow_mut().control, at, 125001);
+    assert!(inspect_live(&device).is_err());
+    put_u32(&mut fake.0.borrow_mut().info, info + 4, 8);
+    let obs = inspect_live(&device).unwrap();
+    assert!(obs.plan(request(Some(0)), Default::default()).is_err());
+    assert!(obs.plan(request(None), Default::default()).is_ok());
+    assert_eq!(
+        read_u32(
+            &obs.plan(direct::Request::Reset, Default::default())
+                .unwrap()
+                .image,
+            at
+        ),
+        125001
+    );
+    device.client.close().unwrap();
+}
+
+#[test]
+fn info_and_advanced_select_the_same_rail_by_pci_id() {
+    for (pci_id, expected) in [
+        (0x2d05_10de, [-3000, 4000]),
+        (0x2f04_10de, [-3000, 4000]),
+        (0x2c09_10de, [20123, -5000]),
+        (0x2c05_10de, [20123, -5000]),
+    ] {
+        let fake = live_fixture();
+        let mut device = mapped(&fake);
+        device.pci_id = Some(pci_id);
+        for (slot, uv) in [(5, -3000i32), (31, 4000)] {
+            put_u32(
+                &mut fake.0.borrow_mut().control,
+                0x3c + slot * 0x40 + 16,
+                uv as u32,
+            );
+        }
+        assert_eq!(
+            read_offsets(&device),
+            Some([Some((-123456, expected[0])), Some((100000, expected[1]))])
+        );
+        let advanced = inspect(&device, ReadProfile::R620Candidate).unwrap();
+        let requests: Vec<_> = advanced
+            .domains
+            .iter()
+            .map(|d| d.offsets.as_ref().unwrap().msvdd_request_uv)
+            .collect();
+        assert_eq!(requests, expected);
+        device.client.close().unwrap();
+    }
+}

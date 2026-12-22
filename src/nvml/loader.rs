@@ -7,7 +7,7 @@ use libloading::Library;
 use std::sync::OnceLock;
 
 use crate::nvml::types::{
-    NvmlClockOffset, NvmlClockType, NvmlDevice, NvmlDeviceArchitecture, NvmlReturn,
+    NvmlClockOffset, NvmlClockType, NvmlDevice, NvmlDeviceArchitecture, NvmlPciInfo, NvmlReturn,
 };
 use libc::{c_char, c_int, c_uint};
 
@@ -335,4 +335,70 @@ pub fn nvml_device_get_index(
             .map_err(|_| crate::nvml::NvmlError::FunctionNotFound)?
     };
     Ok(unsafe { func(device, index) })
+}
+
+pub fn nvml_device_get_pci_info_v3(
+    device: NvmlDevice,
+    pci: *mut NvmlPciInfo,
+) -> Result<NvmlReturn, crate::nvml::NvmlError> {
+    let lib = load_nvml_library()?;
+    let func: libloading::Symbol<unsafe extern "C" fn(NvmlDevice, *mut NvmlPciInfo) -> NvmlReturn> = unsafe {
+        lib.get(b"nvmlDeviceGetPciInfo_v3")
+            .map_err(|_| crate::nvml::NvmlError::FunctionNotFound)?
+    };
+    Ok(unsafe { func(device, pci) })
+}
+
+pub fn nvml_device_get_minor_number(
+    device: NvmlDevice,
+    minor: *mut c_uint,
+) -> Result<NvmlReturn, crate::nvml::NvmlError> {
+    let lib = load_nvml_library()?;
+    let func: libloading::Symbol<unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn> = unsafe {
+        lib.get(b"nvmlDeviceGetMinorNumber")
+            .map_err(|_| crate::nvml::NvmlError::FunctionNotFound)?
+    };
+    Ok(unsafe { func(device, minor) })
+}
+
+pub fn nvml_device_get_vbios_version(
+    device: NvmlDevice,
+    version: *mut c_char,
+    length: c_uint,
+) -> Result<NvmlReturn, crate::nvml::NvmlError> {
+    let lib = load_nvml_library()?;
+    let func: libloading::Symbol<
+        unsafe extern "C" fn(NvmlDevice, *mut c_char, c_uint) -> NvmlReturn,
+    > = unsafe {
+        lib.get(b"nvmlDeviceGetVbiosVersion")
+            .map_err(|_| crate::nvml::NvmlError::FunctionNotFound)?
+    };
+    Ok(unsafe { func(device, version, length) })
+}
+
+pub fn nvml_device_get_virtualization_mode(
+    device: NvmlDevice,
+    mode: *mut c_uint,
+) -> Result<NvmlReturn, crate::nvml::NvmlError> {
+    let lib = load_nvml_library()?;
+    let func: libloading::Symbol<unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn> = unsafe {
+        lib.get(b"nvmlDeviceGetVirtualizationMode")
+            .map_err(|_| crate::nvml::NvmlError::FunctionNotFound)?
+    };
+    Ok(unsafe { func(device, mode) })
+}
+
+pub fn nvml_device_get_mig_mode(
+    device: NvmlDevice,
+    current: *mut c_uint,
+    pending: *mut c_uint,
+) -> Result<NvmlReturn, crate::nvml::NvmlError> {
+    let lib = load_nvml_library()?;
+    let func: libloading::Symbol<
+        unsafe extern "C" fn(NvmlDevice, *mut c_uint, *mut c_uint) -> NvmlReturn,
+    > = unsafe {
+        lib.get(b"nvmlDeviceGetMigMode")
+            .map_err(|_| crate::nvml::NvmlError::FunctionNotFound)?
+    };
+    Ok(unsafe { func(device, current, pending) })
 }
