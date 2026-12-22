@@ -128,23 +128,16 @@ impl LivePermit {
     pub(super) fn execute<T: Transport, E: Environment>(
         self,
         held: &mut Held<T, E>,
-        lock: &crate::rm::snapshot::store::LockedGpu<'_>,
+        lock: &crate::rm::lock::LockedGpu<'_>,
         verify_tuning: impl Fn() -> Result<(), String>,
     ) -> Result<bool, String> {
-        let before = self.before.raw_control().to_vec();
-        // Preserve the intended image separately from the mutable ioctl carrier.
+        lock.check_owner().map_err(|e| e.to_string())?;
+        // The ioctl may mutate its input. Verify the original request independently.
         let expected = self.request;
-        let record = |phase| {
-            lock.record_offset(phase, &before, &expected)
-                .map_err(|e| e.to_string())
-        };
         if !lock.uuid().eq_ignore_ascii_case(&self.before.identity.uuid) {
             return Err("wrong GPU lock".into());
         }
-        let changed = before != expected;
-        if changed {
-            record("prepared").map_err(|e| format!("no SET, intent save failed: {e}"))?;
-        }
+        let changed = self.before.raw_control() != expected;
         let mut attempted = false;
         let result = (|| {
             verify_tuning()?;
@@ -162,31 +155,19 @@ impl LivePermit {
             held.poll_observer().map_err(|e| e.to_string())?;
             Ok(true)
         })();
-        match result {
-            Ok(true) => {
-                record("verified").map_err(|e| format!("SET verified, result save failed: {e}"))?;
-                Ok(true)
-            }
-            Ok(false) => Ok(false),
-            Err(e) => {
-                let phase = if attempted {
-                    "SET outcome uncertain"
-                } else {
-                    "SET not submitted"
-                };
-                if changed {
-                    record(phase)
-                        .map_err(|save| format!("{phase}: {e}, result save failed: {save}"))?;
-                }
-                Err(format!("{phase}: {e}"))
-            }
-        }
+        result.map_err(|error: String| {
+            let phase = if attempted {
+                "SET outcome uncertain"
+            } else {
+                "SET not submitted"
+            };
+            format!("{phase}: {error}")
+        })
     }
 
     fn check<T: Transport, E: Environment>(&self, held: &Held<T, E>) -> Result<(), RmError> {
         let (lease, root, subdevice, instance) = held.observed_binding()?;
         if !self.lease.same(&lease)
-            || !self.lease.active()
             || self.root != root
             || self.subdevice != subdevice
             || self.before.instances.subdevice != instance
@@ -217,7 +198,7 @@ impl Contract {
 /// another absolute request with a zero offset, never a saved-group replay.
 pub(crate) fn set_offset(
     mut selected: crate::rm::Selected<'_>,
-    lock: &mut crate::rm::snapshot::store::LockedGpu<'_>,
+    lock: &mut crate::rm::lock::LockedGpu<'_>,
     request: Request,
     offsets: [Option<i32>; 2],
     power_mw: Option<u32>,

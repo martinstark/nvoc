@@ -1,4 +1,4 @@
-use crate::rm::snapshot::{store::Store, StateError};
+use crate::rm::lock::{StateError, Store};
 use std::{
     fs::{self, DirBuilder},
     os::unix::fs::DirBuilderExt,

@@ -1,4 +1,4 @@
-use super::{model, store::Store, StateError};
+use super::{digest, StateError, Store};
 use std::{
     fs::{self, DirBuilder, File},
     io::{self, BufRead, BufReader, Read, Write},
@@ -31,7 +31,7 @@ impl Temp {
     fn path(&self, suffix: &str) -> PathBuf {
         self.0.join("nvoc").join(format!(
             "gpu-{}{suffix}",
-            model::digest(UUID.to_ascii_lowercase().as_bytes())
+            digest(UUID.to_ascii_lowercase().as_bytes())
         ))
     }
 }
@@ -137,7 +137,7 @@ fn another_process_cannot_lock_until_a_killed_holder_releases_its_descriptor() {
                 "--exact",
                 "--ignored",
                 "--nocapture",
-                "rm::snapshot::tests::child_holds_gpu_lock",
+                "rm::lock::tests::child_holds_gpu_lock",
             ])
             .env("NVOC_STATE_LOCK_TEST_PARENT", &temp.0)
             .stdin(Stdio::piped())
@@ -214,13 +214,9 @@ fn existing_journals_block_experimental_writes_even_when_incomplete() {
 }
 
 #[test]
-fn symlinked_lock_and_audit_log_are_refused() {
+fn symlinked_lock_is_refused() {
     let temp = Temp::new();
     let store = Store::for_test(&temp.0).unwrap();
     symlink("missing", temp.path(".lock")).unwrap();
     assert!(store.lock(UUID).is_err());
-    fs::remove_file(temp.path(".lock")).unwrap();
-    let lock = store.lock(UUID).unwrap();
-    symlink("missing", temp.path(".xbar.jsonl")).unwrap();
-    assert!(lock.record_offset("prepared", &[0], &[1]).is_err());
 }

@@ -31,7 +31,7 @@ pub struct GpuInfoSnapshot {
     pub power_max_w: Option<u32>,
 }
 
-/// The CLI can reuse an advanced reading. Capture telemetry stays NVML-only.
+/// Reuse configured offsets from the optional measurement query.
 pub fn collect_info(
     device: NvmlDevice,
     index: u32,

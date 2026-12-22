@@ -44,8 +44,8 @@ Only selected four-byte frequency and voltage fields change in the fresh group. 
 verifies the full readback, graphics and memory offsets, and power limits.
 It cannot verify hidden settings or guarantee persistence after exit.
 
-`/run/nvoc/gpu-*.xbar.jsonl` records intent and outcome. A missing result
-leaves the outcome uncertain. Check `nvoc info` before retrying.
+If a write is interrupted or its outcome is uncertain, check `nvoc info`
+before retrying. nvoc does not save or replay settings.
 
 ## Voltage requests
 

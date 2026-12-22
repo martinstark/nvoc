@@ -7,17 +7,31 @@ use super::{
 };
 use std::{
     io,
-    time::{Duration, Instant},
+    rc::{Rc, Weak},
+    time::Duration,
 };
 
-mod lease;
 mod native;
-mod report;
-pub(in crate::rm) use lease::Lease;
+
 pub(super) use native::NativeSource;
-use report::Action;
-pub(crate) use report::Report;
-pub(super) use report::{Revocation, State};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum State {
+    Starting,
+    Armed,
+    Revoked,
+    Closed,
+}
+
+// Only the armed observer owns a strong reference. A permit cannot keep it
+// alive, and a replacement observer always has a distinct allocation.
+pub(super) struct Lease(Weak<()>);
+
+impl Lease {
+    pub(super) fn same(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0) && self.0.strong_count() == 1
+    }
+}
 
 const EVENT_CLASS: u32 = 0x79;
 const SET_NOTIFICATION: u32 = 0x2080_0301;
@@ -39,15 +53,14 @@ struct Event {
 
 pub(super) struct Observer {
     owner: u32,
-    lease: lease::Owner,
+    lease: Option<Rc<()>>,
     root: u32,
     subdevice: u32,
     instance: u32,
     source: Option<Box<dyn EventSource>>,
     bind_attempted: bool,
     events: Vec<Event>,
-    started: Instant,
-    pub(super) report: Report,
+    pub(super) state: State,
 }
 
 impl Observer {
@@ -55,47 +68,32 @@ impl Observer {
         let owner = std::process::id();
         Self {
             owner,
-            lease: lease::Owner::new(),
+            lease: None,
             root,
             subdevice,
             instance,
             source: None,
             bind_attempted: false,
             events: vec![],
-            started: Instant::now(),
-            report: Report::new(owner, root, subdevice, instance),
+            state: State::Starting,
         }
     }
 
-    fn record(
-        &mut self,
-        action: Action,
-        id: Option<u32>,
-        handle: Option<u32>,
-        result: Result<(), &RmError>,
-    ) {
-        self.report.record(
-            action,
-            id,
-            handle,
-            self.started.elapsed(),
-            result.map(|_| None),
-        );
+    pub(super) fn binding(&self, root: u32, subdevice: u32, instance: u32) -> Option<Lease> {
+        if self.owner != std::process::id()
+            || self.state != State::Armed
+            || (self.root, self.subdevice, self.instance) != (root, subdevice, instance)
+        {
+            return None;
+        }
+        Some(Lease(Rc::downgrade(self.lease.as_ref()?)))
     }
 
-    pub(super) fn revoke(&mut self, reason: Revocation) {
-        self.lease.revoke();
-        if self.report.state == State::Closed {
-            return;
+    pub(super) fn revoke(&mut self) {
+        self.lease = None;
+        if self.state != State::Closed {
+            self.state = State::Revoked;
         }
-        if self.report.revoked_by.is_none() {
-            self.report.revoked_by = Some(reason);
-        }
-        self.report.state = State::Revoked;
-    }
-
-    pub(super) fn lease(&self) -> Lease {
-        self.lease.lease()
     }
 
     pub(super) fn setup<T: Transport>(
@@ -103,18 +101,13 @@ impl Observer {
         client: &mut Client<T>,
         open: impl FnOnce() -> Result<Box<dyn EventSource>, RmError>,
     ) -> Result<(), RmError> {
-        let result = open();
-        self.record(Action::Open, None, None, result.as_ref().map(|_| ()));
-        self.source = Some(result?);
+        self.source = Some(open()?);
         let key = self.source.as_ref().unwrap().key();
-        self.report.descriptor_key = Some(key);
         if key > i32::MAX as u32 {
             return Err(invalidated("notification descriptor key is invalid"));
         }
         self.bind_attempted = true;
-        let result = self.source.as_mut().unwrap().bind(self.root);
-        self.record(Action::Bind, None, None, result.as_ref().map(|_| ()));
-        result?;
+        self.source.as_mut().unwrap().bind(self.root)?;
         for id in NOTIFICATIONS {
             let params = abi::EventAllocParams {
                 parent_client: self.root,
@@ -138,12 +131,6 @@ impl Observer {
             bytes[16..].copy_from_slice(&params.data.to_le_bytes());
             // SAFETY: fixed NV0005 layout with class 0x79; data is an owned OS-event fd key, not a userspace pointer.
             let result = unsafe { client.allocate(self.subdevice, EVENT_CLASS, &mut bytes) };
-            self.record(
-                Action::Allocate,
-                Some(id),
-                result.as_ref().ok().copied(),
-                result.as_ref().map(|_| ()),
-            );
             self.events.push(Event {
                 id,
                 handle: result?,
@@ -153,17 +140,11 @@ impl Observer {
         for index in 0..self.events.len() {
             self.events[index].enable_attempted = true;
             let id = self.events[index].id;
-            let result = self.set_notification(client, id, 2);
-            self.record(Action::Enable, Some(id), None, result.as_ref().map(|_| ()));
-            result?;
+            self.set_notification(client, id, 2)?;
         }
-        self.poll(Duration::ZERO)?;
-        if self.report.revoked_by.is_none() {
-            if !self.lease.arm() {
-                return Err(invalidated("notification lease could not be armed"));
-            }
-            self.report.state = State::Armed;
-            self.report.armed_elapsed_ns = Some(self.started.elapsed().as_nanos());
+        if self.poll(Duration::ZERO)? == State::Starting {
+            self.lease = Some(Rc::new(()));
+            self.state = State::Armed;
         }
         Ok(())
     }
@@ -190,17 +171,13 @@ impl Observer {
 
     pub(super) fn poll(&mut self, timeout: Duration) -> Result<State, RmError> {
         if self.owner != std::process::id() {
-            self.revoke(Revocation::ForeignProcess);
+            self.revoke();
             return Err(invalidated(
                 "notification observer belongs to another process",
             ));
         }
-        if matches!(self.report.state, State::Revoked | State::Closed) {
-            return Ok(self.report.state);
-        }
-        if self.report.state == State::Armed && !self.lease.lease().active() {
-            self.revoke(Revocation::ContextLost);
-            return Ok(State::Revoked);
+        if matches!(self.state, State::Revoked | State::Closed) {
+            return Ok(self.state);
         }
         let result = self
             .source
@@ -211,34 +188,26 @@ impl Observer {
                 query: "notification poll",
                 source,
             });
-        self.report.record(
-            Action::Poll,
-            None,
-            None,
-            self.started.elapsed(),
-            result.as_ref().map(|mask| Some(*mask)),
-        );
         match result {
-            Ok(0) => Ok(self.report.state),
-            Ok(revents) => {
-                self.revoke(Revocation::Readiness { revents });
+            Ok(0) => Ok(self.state),
+            Ok(_) => {
+                self.revoke();
                 Ok(State::Revoked)
             }
             Err(error) => {
-                self.revoke(Revocation::PollError);
+                self.revoke();
                 Err(error)
             }
         }
     }
 
     pub(super) fn close<T: Transport>(&mut self, client: &mut Client<T>) -> Result<(), RmError> {
-        self.lease.revoke();
-        if self.report.state == State::Closed {
+        self.revoke();
+        if self.state == State::Closed {
             return Ok(());
         }
         if self.owner != std::process::id() {
-            self.revoke(Revocation::ForeignProcess);
-            self.report.state = State::Closed;
+            self.state = State::Closed;
             return Err(invalidated(
                 "notification cleanup belongs to another process",
             ));
@@ -249,7 +218,6 @@ impl Observer {
             if event.enable_attempted {
                 let id = event.id;
                 let result = self.set_notification(client, id, 0);
-                self.record(Action::Disable, Some(id), None, result.as_ref().map(|_| ()));
                 if let Err(error) = result {
                     errors.push(error);
                 }
@@ -257,12 +225,6 @@ impl Observer {
         }
         while let Some(event) = self.events.pop() {
             let result = client.free_leaf(event.handle);
-            self.record(
-                Action::Free,
-                Some(event.id),
-                Some(event.handle),
-                result.as_ref().map(|_| ()),
-            );
             if let Err(error) = result {
                 errors.push(error);
             }
@@ -270,26 +232,17 @@ impl Observer {
         if self.bind_attempted {
             self.bind_attempted = false;
             let result = self.source.as_mut().unwrap().unbind(self.root);
-            self.record(Action::Unbind, None, None, result.as_ref().map(|_| ()));
             if let Err(error) = result {
                 errors.push(error);
             }
         }
         drop(self.source.take());
-        if self.report.revoked_by.is_none() {
-            self.report.revoked_by = Some(Revocation::Closed);
-        }
-        self.report.state = State::Closed;
-        self.record(Action::Close, None, None, Ok(()));
+        self.state = State::Closed;
         if errors.is_empty() {
             Ok(())
         } else {
             Err(RmError::Cleanup { errors })
         }
-    }
-
-    pub(super) fn setup_failed(&mut self) {
-        self.revoke(Revocation::SetupError);
     }
 }
 

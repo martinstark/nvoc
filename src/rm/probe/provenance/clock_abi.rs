@@ -215,26 +215,6 @@ fn sequence(mut site: Site<'_>) -> Option<()> {
 }
 
 #[test]
-#[ignore = "read-only offline inspection of an unpacked NVML file, never loads code"]
-fn offline_nvml_clock_abi() {
-    let path = std::env::var_os("NVOC_TEST_NVML_ELF").unwrap();
-    let file = File::open(path).unwrap();
-    let elf = elf::Elf::read(&file, file.metadata().unwrap().len()).unwrap();
-    let segment = elf
-        .segments
-        .iter()
-        .find(|s| s.kind == 1 && s.flags & 7 == 5 && s.bytes <= MAX_CODE)
-        .unwrap();
-    let mut code = vec![0; segment.bytes as usize];
-    file.read_exact_at(&mut code, segment.offset).unwrap();
-    let expected = std::env::var("NVOC_TEST_EXPECT_ABI")
-        .unwrap_or_else(|_| "true".into())
-        .parse::<bool>()
-        .unwrap();
-    assert_eq!(recognized(&code), expected);
-}
-
-#[test]
 fn driver_consistency_is_relative_to_the_host() {
     for version in ["610.57.04", "999.42"] {
         let path = PathBuf::from(format!("/usr/lib/libnvidia-ml.so.{version}"));

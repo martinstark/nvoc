@@ -33,15 +33,8 @@ impl Mock {
         let log = temp.0.join("events");
         let mut command = Command::new("cc");
         command
-            .args([
-                "-shared",
-                "-fPIC",
-                "-std=c11",
-                "-Wl,--build-id=sha1",
-                "-DOWNER_MOCK",
-            ])
+            .args(["-shared", "-fPIC", "-std=c11", "-Wl,--build-id=sha1"])
             .arg(format!("-DOWNER_LOG=\"{}\"", log.display()))
-            .arg(format!("-DOWNER_OBJECT=\"{}\"", path.display()))
             .args(flags)
             .arg("-o")
             .arg(&path)
@@ -64,16 +57,12 @@ impl Mock {
         fs::read_to_string(&self.log).unwrap_or_default()
     }
     pub(in crate::rm::probe) fn image(&self) -> Result<VerifiedLibrary> {
-        let file = File::open(&self.path)?;
-        let sha = hash(&file, file.metadata()?.len())?;
-        // SAFETY: the fixture and its constructors are compiled from reviewed CPU-only code.
-        unsafe {
-            VerifiedLibrary::open(
-                &self.path,
-                &sha,
-                &super::super::nvml_owner::required_symbols(),
-            )
-        }
+        self.with_symbols(super::super::nvml_owner::SYMBOLS)
+    }
+
+    fn with_symbols(&self, names: &[&'static str]) -> Result<VerifiedLibrary> {
+        // SAFETY: this fixture is a locally compiled CPU-only mock.
+        unsafe { VerifiedLibrary::open_checked(&self.path, names, |_| Ok(())) }
     }
 }
 
@@ -94,10 +83,9 @@ pub(super) fn note(id: &[u8]) -> Vec<u8> {
 fn loaded_symbols_bind_one_retained_file_and_matching_live_build_note() {
     let mock = Mock::new(&[]);
     let image = mock.image().unwrap();
-    assert_eq!(image.symbols.len(), 17);
+    assert_eq!(image.symbols.len(), super::super::nvml_owner::SYMBOLS.len());
     assert_eq!(mock.events(), "C");
-    assert_eq!(image.record.sha256.len(), 64);
-    assert_eq!(image.record.build_id.len(), 40);
+    assert_eq!(image.elf.build_id.len(), 40);
     image.verify().unwrap();
     assert!(image
         .symbols
@@ -108,19 +96,7 @@ fn loaded_symbols_bind_one_retained_file_and_matching_live_build_note() {
 }
 
 #[test]
-fn hash_or_missing_build_id_refuses_loading_before_constructors() {
-    let mock = Mock::new(&[]);
-    // SAFETY: trusted fixture; hash intentionally does not match.
-    assert!(unsafe {
-        VerifiedLibrary::open(
-            &mock.path,
-            &"0".repeat(64),
-            &super::super::nvml_owner::required_symbols(),
-        )
-    }
-    .is_err());
-    assert!(mock.events().is_empty());
-    drop(mock);
+fn missing_build_id_refuses_loading_before_constructors() {
     let mock = Mock::new(&["-Wl,--build-id=none"]);
     assert!(mock.image().is_err());
     assert!(mock.events().is_empty());
@@ -149,18 +125,9 @@ fn deleted_replaced_or_metadata_changed_images_cannot_continue_queries() {
 #[test]
 fn dependency_symbols_and_duplicate_names_are_not_accepted_as_object_bindings() {
     let mock = Mock::new(&[]);
-    let file = File::open(&mock.path).unwrap();
-    let sha = hash(&file, file.metadata().unwrap().len()).unwrap();
-    // SAFETY: fixture is trusted; printf deliberately resolves to its libc dependency.
-    assert!(
-        unsafe { VerifiedLibrary::open(&mock.path, &sha, &["nvmlInit_v2", "printf"]) }.is_err()
-    );
+    assert!(mock.with_symbols(&["nvmlInit_v2", "printf"]).is_err());
     assert_eq!(mock.events(), "CD");
-    // SAFETY: duplicate table is intentionally rejected before use.
-    assert!(
-        unsafe { VerifiedLibrary::open(&mock.path, &sha, &["nvmlInit_v2", "nvmlInit_v2"]) }
-            .is_err()
-    );
+    assert!(mock.with_symbols(&["nvmlInit_v2", "nvmlInit_v2"]).is_err());
     assert_eq!(mock.events(), "CDCD");
 }
 
@@ -256,7 +223,7 @@ fn inconsistent_maps_get_three_bounded_reads_before_any_object_resolution() {
 fn loaded_note_mismatch_is_not_accepted_as_file_identity_alone() {
     let mock = Mock::new(&[]);
     let mut image = mock.image().unwrap();
-    image.record.build_id = "0".repeat(40);
+    image.elf.build_id = "0".repeat(40);
     assert!(image.verify().is_err());
     image.close().unwrap();
     assert_eq!(mock.events(), "CD");

@@ -4,34 +4,14 @@
 use super::provenance::VerifiedLibrary;
 use super::{Error, Result};
 use crate::{
-    nvml::{identity::PciInfo, NvmlDevice},
+    nvml::{
+        identity::PciInfo,
+        types::{NvmlPciInfo, NVML_CLOCK_OFFSET_V1},
+        NvmlDevice,
+    },
     rm::device::{DeviceIdentity, PciAddress},
 };
 use libc::c_char;
-#[cfg(test)]
-pub(super) const READ_SYMBOLS: [&str; 14] = [
-    "nvmlSystemGetDriverVersion",
-    "nvmlDeviceGetUUID",
-    "nvmlDeviceGetPciInfo_v3",
-    "nvmlDeviceGetMinorNumber",
-    "nvmlDeviceGetVbiosVersion",
-    "nvmlDeviceGetArchitecture",
-    "nvmlDeviceGetVirtualizationMode",
-    "nvmlDeviceGetMigMode",
-    "nvmlDeviceGetClockOffsets",
-    "nvmlDeviceGetPowerManagementLimit",
-    "nvmlDeviceGetPowerManagementLimitConstraints",
-    "nvmlDeviceGetPowerManagementDefaultLimit",
-    "nvmlDeviceGetGspFirmwareVersion",
-    "nvmlDeviceGetGspFirmwareMode",
-];
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct Device {
-    pub(super) handle: NvmlDevice,
-}
-
 #[repr(C)]
 struct ClockOffset {
     version: u32,
@@ -42,19 +22,8 @@ struct ClockOffset {
     max: i32,
 }
 
-#[repr(C)]
-struct Pci {
-    legacy: [u8; 16],
-    domain: u32,
-    bus: u32,
-    slot: u32,
-    device_id: u32,
-    subsystem_id: u32,
-    address: [u8; 32],
-}
-
 const _: () = {
-    assert!(std::mem::size_of::<Device>() == 8);
+    assert!(std::mem::size_of::<NvmlDevice>() == 8);
     assert!(std::mem::size_of::<ClockOffset>() == 24);
     assert!(std::mem::align_of::<ClockOffset>() == 4);
     assert!(std::mem::offset_of!(ClockOffset, clock_type) == 4);
@@ -62,14 +31,11 @@ const _: () = {
     assert!(std::mem::offset_of!(ClockOffset, current) == 12);
     assert!(std::mem::offset_of!(ClockOffset, min) == 16);
     assert!(std::mem::offset_of!(ClockOffset, max) == 20);
-    assert!(std::mem::size_of::<Pci>() == 68);
-    assert!(std::mem::offset_of!(Pci, domain) == 16);
-    assert!(std::mem::offset_of!(Pci, address) == 36);
 };
 
 pub(super) struct Collector<'a> {
     source: &'a VerifiedLibrary,
-    device: Device,
+    device: NvmlDevice,
     owner: u32,
     last_status: Option<u32>,
 }
@@ -88,7 +54,7 @@ impl<'a> Collector<'a> {
         image.verify()?;
         Ok(Self {
             source: image,
-            device: Device { handle: device },
+            device,
             owner: std::process::id(),
             last_status: None,
         })
@@ -97,7 +63,7 @@ impl<'a> Collector<'a> {
     fn query<S, T>(
         &mut self,
         mut storage: S,
-        call: impl FnOnce(&VerifiedLibrary, Device, &mut S) -> std::result::Result<u32, String>,
+        call: impl FnOnce(&VerifiedLibrary, NvmlDevice, &mut S) -> std::result::Result<u32, String>,
         decode: impl FnOnce(&S) -> std::result::Result<T, String>,
     ) -> Option<T> {
         self.last_status = None;
@@ -122,8 +88,10 @@ impl<'a> Collector<'a> {
                         lib.function::<unsafe extern "C" fn(*mut c_char, u32) -> u32>(api)
                             .map(|f| f(bytes.as_mut_ptr().cast(), N as u32))
                     } else {
-                        lib.function::<unsafe extern "C" fn(Device, *mut c_char, u32) -> u32>(api)
-                            .map(|f| f(device, bytes.as_mut_ptr().cast(), N as u32))
+                        lib.function::<unsafe extern "C" fn(NvmlDevice, *mut c_char, u32) -> u32>(
+                            api,
+                        )
+                        .map(|f| f(device, bytes.as_mut_ptr().cast(), N as u32))
                     }
                 }
             },
@@ -137,7 +105,7 @@ impl<'a> Collector<'a> {
             |lib, device, value| {
                 // SAFETY: each allowlisted scalar query takes a device and initialized u32 output.
                 unsafe {
-                    lib.function::<unsafe extern "C" fn(Device, *mut u32) -> u32>(api)
+                    lib.function::<unsafe extern "C" fn(NvmlDevice, *mut u32) -> u32>(api)
                         .map(|f| f(device, value.as_mut_ptr()))
                 }
             },
@@ -158,7 +126,7 @@ impl<'a> Collector<'a> {
                 let pointer = value.as_mut_ptr();
                 // SAFETY: two distinct initialized u32 outputs in this array, fixed read signatures.
                 unsafe {
-                    lib.function::<unsafe extern "C" fn(Device, *mut u32, *mut u32) -> u32>(api)
+                    lib.function::<unsafe extern "C" fn(NvmlDevice, *mut u32, *mut u32) -> u32>(api)
                         .map(|f| f(device, pointer, pointer.add(1)))
                 }
             },
@@ -172,9 +140,9 @@ impl<'a> Collector<'a> {
         )
     }
 
-    pub(super) fn offset(&mut self, clock_type: u32) -> Option<Offset> {
+    pub(super) fn offset(&mut self, clock_type: u32) -> Option<i32> {
         let raw = ClockOffset {
-            version: 0x0100_0018,
+            version: NVML_CLOCK_OFFSET_V1,
             clock_type,
             pstate: 0,
             current: i32::MIN,
@@ -186,48 +154,42 @@ impl<'a> Collector<'a> {
             |lib, device, raw| {
                 // SAFETY: initialized exact 24-byte integer-only v1 carrier, not Rust enum storage.
                 unsafe {
-                    lib.function::<unsafe extern "C" fn(Device, *mut ClockOffset) -> u32>(
+                    lib.function::<unsafe extern "C" fn(NvmlDevice, *mut ClockOffset) -> u32>(
                         "nvmlDeviceGetClockOffsets",
                     )
                     .map(|f| f(device, raw))
                 }
             },
             |raw| {
-                let offset = Offset {
-                    version: raw.version,
-                    clock_type: raw.clock_type,
-                    pstate: raw.pstate,
-                    offset_mhz: raw.current,
-                    min_mhz: raw.min,
-                    max_mhz: raw.max,
-                };
-                offset
-                    .validate(clock_type)
-                    .map_err(|error| error.to_string())?;
-                if raw.current == i32::MIN {
-                    return Err("offset output not written".into());
+                if raw.version != NVML_CLOCK_OFFSET_V1
+                    || raw.clock_type != clock_type
+                    || raw.pstate != 0
+                    || raw.current == i32::MIN
+                    || !(raw.min..=raw.max).contains(&raw.current)
+                {
+                    return Err("invalid NVML offset response".into());
                 }
-                Ok(offset)
+                Ok(raw.current)
             },
         )
     }
 
     fn pci(&mut self) -> Option<(PciAddress, u32)> {
-        let raw = Pci {
-            legacy: [0xff; 16],
+        let raw = NvmlPciInfo {
+            bus_id_legacy: [-1; 16],
             domain: u32::MAX,
             bus: u32::MAX,
-            slot: u32::MAX,
-            device_id: u32::MAX,
-            subsystem_id: u32::MAX,
-            address: [0xff; 32],
+            device: u32::MAX,
+            pci_device_id: u32::MAX,
+            pci_subsystem_id: u32::MAX,
+            bus_id: [-1; 32],
         };
         self.query(
             raw,
             |lib, device, raw| {
                 // SAFETY: pinned v3 layout is exactly 68 initialized pointer-free bytes.
                 unsafe {
-                    lib.function::<unsafe extern "C" fn(Device, *mut Pci) -> u32>(
+                    lib.function::<unsafe extern "C" fn(NvmlDevice, *mut NvmlPciInfo) -> u32>(
                         "nvmlDeviceGetPciInfo_v3",
                     )
                     .map(|f| f(device, raw))
@@ -235,11 +197,11 @@ impl<'a> Collector<'a> {
             },
             |raw| {
                 let info = PciInfo {
-                    device_id: raw.device_id,
+                    device_id: raw.pci_device_id,
                     domain: raw.domain,
                     bus: raw.bus,
-                    device: raw.slot,
-                    bus_id: text(&raw.address)?,
+                    device: raw.device,
+                    bus_id: text(&raw.bus_id.map(|c| c as u8))?,
                 };
                 PciAddress::from_nvml(&info)
                     .map(|address| (address, info.device_id))
@@ -319,27 +281,4 @@ fn text(bytes: &[u8]) -> std::result::Result<String, String> {
         return Err("string is empty or contains control characters".into());
     }
     Ok(value.into())
-}
-
-pub(super) struct Offset {
-    pub version: u32,
-    pub clock_type: u32,
-    pub pstate: u32,
-    pub offset_mhz: i32,
-    pub min_mhz: i32,
-    pub max_mhz: i32,
-}
-
-impl Offset {
-    pub(super) fn validate(&self, clock_type: u32) -> Result<()> {
-        if self.version != crate::nvml::types::NVML_CLOCK_OFFSET_V1
-            || self.clock_type != clock_type
-            || self.pstate != 0
-            || self.min_mhz > self.max_mhz
-            || !(self.min_mhz..=self.max_mhz).contains(&self.offset_mhz)
-        {
-            return Err(Error::Refused("invalid independent offset structure"));
-        }
-        Ok(())
-    }
 }

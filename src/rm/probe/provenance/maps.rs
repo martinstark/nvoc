@@ -1,7 +1,6 @@
 use crate::rm::probe::{Error, Result};
-use serde::Serialize;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone)]
 pub(super) struct Mapping {
     pub start: u64,
     pub end: u64,

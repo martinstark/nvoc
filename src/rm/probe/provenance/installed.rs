@@ -68,9 +68,8 @@ impl VerifiedLibrary {
         // SAFETY: the retained file must match this administrator-controlled
         // directory entry. open_checked rejects writable or linked objects.
         unsafe {
-            Self::open_checked(&target, names, |record| {
-                if record.file.uid != uid || FileTag::read(&fs::metadata(&source)?)? != record.file
-                {
+            Self::open_checked(&target, names, |tag| {
+                if tag.uid != uid || FileTag::read(&fs::metadata(&source)?)? != *tag {
                     return Err(Error::Refused("untrusted installed NVML backing object"));
                 }
                 Ok(())
@@ -91,37 +90,4 @@ impl VerifiedLibrary {
         // SAFETY: the installation fixture is the reviewed CPU-only mock.
         unsafe { Self::from_installation(dir, &soname, fs::metadata(dir)?.uid(), names) }
     }
-}
-
-#[test]
-#[ignore = "read-only system NVML mapping qualification on Btrfs"]
-fn installed_btrfs_nvml_mapping() {
-    let image =
-        VerifiedLibrary::installed(&super::super::nvml_owner::installed::symbols()).unwrap();
-    let tag = &image.record.file;
-    let mapping = &image.symbols["nvmlInit_v2"].mapping;
-    println!(
-        "{} sha256={} retained={}:{} mapped={}:{} inode={} symbols={}",
-        image.path.display(),
-        image.record.sha256,
-        libc::major(tag.device),
-        libc::minor(tag.device),
-        mapping.major,
-        mapping.minor,
-        mapping.inode,
-        image.symbols.len()
-    );
-    assert!(
-        !tag.matches(mapping),
-        "expected original device-number mismatch"
-    );
-    image.verify().unwrap();
-    image
-        .clock_abi(
-            fs::read_to_string("/sys/module/nvidia/version")
-                .unwrap()
-                .trim(),
-        )
-        .unwrap();
-    image.close().unwrap();
 }
