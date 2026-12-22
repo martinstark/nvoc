@@ -60,7 +60,7 @@ pub struct OverclockParams {
 
 #[derive(Debug)]
 pub enum Operation {
-    Info { json: bool, advanced: bool },
+    Info { json: bool, experimental: bool },
     Reset { experimental: bool, dry_run: bool },
     Overclock(OverclockParams),
     List(ListFormat),
@@ -281,10 +281,8 @@ impl Config {
                     .arg(devices_arg())
                     .arg(json_arg())
                     .arg(
-                        Arg::new("advanced")
-                            .long("advanced")
-                            .help("Show experimental read-only clock-domain information")
-                            .action(ArgAction::SetTrue),
+                        experimental_arg()
+                            .help("Show XBAR/SYS ranges and measured clocks (read-only)"),
                     ),
             )
             .subcommand(
@@ -374,7 +372,7 @@ impl Config {
                     .unwrap_or_default(),
                 operation: Operation::Info {
                     json: sub_matches.get_flag("json"),
-                    advanced: sub_matches.get_flag("advanced"),
+                    experimental: sub_matches.get_flag("experimental"),
                 },
             }),
             Some(("list", sub_matches)) => {
@@ -521,26 +519,27 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_info_does_not_request_advanced_queries() {
+    fn ordinary_info_does_not_request_experimental_queries() {
         let config = Config::try_from_iter(["nvoc", "info"]).unwrap();
         assert!(matches!(
             config.operation,
             Operation::Info {
                 json: false,
-                advanced: false
+                experimental: false
             }
         ));
     }
 
     #[test]
-    fn advanced_info_supports_json_and_device_selectors_without_requiring_root() {
+    fn experimental_info_supports_json_and_device_selectors_without_requiring_root() {
         let config =
-            Config::try_from_iter(["nvoc", "info", "--advanced", "--json", "-d", "all"]).unwrap();
+            Config::try_from_iter(["nvoc", "info", "--experimental", "--json", "-d", "all"])
+                .unwrap();
         assert!(matches!(
             config.operation,
             Operation::Info {
                 json: true,
-                advanced: true
+                experimental: true
             }
         ));
         assert!(matches!(config.devices, Devices::All));
@@ -548,9 +547,10 @@ mod tests {
     }
 
     #[test]
-    fn advanced_option_is_only_accepted_by_info() {
+    fn reject_retired_advanced_flag_and_experimental_list() {
         for args in [
-            vec!["nvoc", "list", "--advanced"],
+            vec!["nvoc", "list", "--experimental"],
+            vec!["nvoc", "info", "--advanced"],
             vec!["nvoc", "reset", "--advanced"],
             vec!["nvoc", "--advanced", "-o", "100"],
         ] {
@@ -1031,7 +1031,7 @@ mod tests {
     fn read_only_operations_do_not_require_root() {
         assert!(!Operation::Info {
             json: false,
-            advanced: false
+            experimental: false
         }
         .requires_root());
         assert!(!Operation::List(ListFormat::Human).requires_root());

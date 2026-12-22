@@ -44,20 +44,13 @@ impl Environment for Env {
     }
 }
 
-fn live_fixture() -> Fake {
-    let fake = Fake::new();
-    fake.0.borrow_mut().info[0] = 0xff;
-    fake.0.borrow_mut().control[0] = 0xff;
-    fake
-}
-
 #[test]
 fn experimental_layout_uses_live_bytes_and_keeps_observed_identity() {
     for (driver, kernel, uuid) in [
         ("615.78.08", "kernel-a", "GPU-a"),
         ("999.22", "kernel-b", "GPU-b"),
     ] {
-        let fake = live_fixture();
+        let fake = Fake::new();
         let mut device = mapped(&fake);
         device.identity.uuid = uuid.into();
         let env = Env {
@@ -98,7 +91,7 @@ fn experimental_layout_uses_live_bytes_and_keeps_observed_identity() {
 #[test]
 fn experimental_layout_rejects_unknown_or_ambiguous_groups_before_planning() {
     for case in 0..7 {
-        let fake = live_fixture();
+        let fake = Fake::new();
         {
             let mut state = fake.0.borrow_mut();
             let xbar = 0x30 + 5 * 0x180;
@@ -149,7 +142,7 @@ fn preview_subprocess() {
         Installed::with_fixture(|owner| {
             let result = crate::run_config(config, |spec, params| {
                 crate::gpu::experimental::preview_with(owner, spec, params, |device, offset| {
-                    let fake = live_fixture();
+                    let fake = Fake::new();
                     calls.set(calls.get() + 1);
                     // Both groups begin at zero. Inject a missing XBAR on only
                     // the first GPU for one case and verify the second runs.
@@ -242,7 +235,7 @@ fn preview_subprocess() {
 #[test]
 fn ordinary_offset_info_only_reads_configuration() {
     for valid in [true, false] {
-        let fake = live_fixture();
+        let fake = Fake::new();
         let device = mapped(&fake);
         {
             let mut state = fake.0.borrow_mut();
@@ -279,7 +272,7 @@ fn ordinary_offset_info_only_reads_configuration() {
 
 #[test]
 fn changed_xbar_range_rejects_stale_requests_and_invalid_current_values() {
-    let fake = live_fixture();
+    let fake = Fake::new();
     let device = mapped(&fake);
     let max = 0x30 + 5 * 0x180 + 0x28;
     let offset = 0x3c + 5 * 0x40 + 12;
@@ -315,7 +308,7 @@ fn changed_xbar_range_rejects_stale_requests_and_invalid_current_values() {
 
 #[test]
 fn sys_uses_its_own_range_and_sparse_slot() {
-    let fake = live_fixture();
+    let fake = Fake::new();
     let device = mapped(&fake);
     let at = 0x3c + 31 * 0x40 + 12;
     let info = 0x30 + 31 * 0x180;
@@ -359,7 +352,7 @@ fn info_and_advanced_select_the_same_rail_by_pci_id() {
         (Some(0x2c09_10de), [Some(20123), Some(-5000)]),
         (Some(0x2c05_10de), [Some(20123), Some(-5000)]),
     ] {
-        let fake = live_fixture();
+        let fake = Fake::new();
         let mut device = mapped(&fake);
         device.pci_id = pci_id;
         for (slot, uv) in [(5, -3000i32), (31, 4000)] {
@@ -376,7 +369,7 @@ fn info_and_advanced_select_the_same_rail_by_pci_id() {
             })
         });
         assert_eq!(read_offsets(&device), Some(offsets));
-        let advanced = inspect(&device, ReadProfile::R620Candidate).unwrap();
+        let advanced = inspect_live(&device).unwrap();
         assert_eq!(
             advanced
                 .domains

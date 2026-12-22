@@ -143,7 +143,7 @@ nvoc info --json
 
 Plain `nvoc info` shows configured XBAR and SYS offsets (MHz) and MSVDD
 requests (mV). No experimental flag or sudo is needed when device permissions
-allow. Unavailable values appear as `n/a` or JSON `null`. Use `--advanced`
+allow. Unavailable values appear as `n/a` or JSON `null`. Use `--experimental`
 for measured clocks. Physical rail voltage is unavailable.
 
 ### Experimental XBAR and SYS offsets
@@ -189,16 +189,16 @@ group. Ordinary settings can remain applied if the group write fails.
 Experimental reset attempts ordinary resets even if the group fails.
 See [compatibility and testing](docs/rm-xbar-direct.md).
 
-### Advanced information (experimental)
+### Experimental information
 
 ```bash
-nvoc info --advanced
-nvoc info -d all --advanced --json
+nvoc info --experimental
+nvoc info -d all --experimental --json
 ```
 
 Shows offset ranges, configured requests and measured XBAR/SYS clocks on
-supported drivers. Queries are read-only. A failed advanced query leaves
-ordinary NVML info available.
+compatible driver layouts. Queries are read-only. If the layout is
+unrecognized, ordinary NVML info remains available.
 
 See [driver support and JSON fields](docs/rm-xbar-direct.md#information).
 

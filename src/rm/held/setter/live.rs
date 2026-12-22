@@ -50,7 +50,7 @@ pub(super) struct LivePermit {
     lease: Lease,
     root: u32,
     subdevice: u32,
-    before: Snapshot<ControlLayout>,
+    before: Snapshot,
     request: [u8; CONTROL_SIZE],
 }
 

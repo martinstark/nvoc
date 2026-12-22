@@ -18,6 +18,8 @@ fn responses() -> (Vec<u8>, Vec<u8>) {
     let mask = (1u32 << 5) | (1u32 << 31);
     let mut info = vec![0; 0x3030];
     let mut control = vec![0; 0x83c];
+    info[0] = 0xff;
+    control[0] = 0xff;
     put_u32(&mut info, 4, mask);
     put_u32(&mut control, 4, mask);
     for (slot, id, frequency, voltage) in [
@@ -225,31 +227,32 @@ fn mapped(fake: &Fake) -> MappedDevice<Fake> {
 }
 
 fn capture(fake: &Fake) -> Result<Snapshot, RmError> {
-    discover_with_driver("615.78.08", || Ok(mapped(fake)))
+    discover_mapped(mapped(fake))
 }
+
 #[test]
-fn exact_profiles_are_selected_before_opening_any_rm_session() {
-    for version in ["555.42.02", "610.57.05", "615.78.08-extra", "616.1", ""] {
-        let opened = Cell::new(false);
+fn incompatible_layouts_stop_before_measurements() {
+    for case in 0..4 {
         let fake = Fake::new();
-        let result = discover_with_driver(version, || {
-            opened.set(true);
-            Ok(mapped(&fake))
-        });
-        assert!(
-            matches!(result, Err(RmError::UnsupportedDriver { version: actual }) if actual == version)
-        );
-        assert!(!opened.get());
-        assert!(fake.0.borrow().queries.is_empty());
+        {
+            let mut state = fake.0.borrow_mut();
+            match case {
+                0 => state.info[0] = 0,
+                1 => state.control[0] = 0,
+                2 => put_u32(&mut state.control, 0x3c + 5 * 0x40 + 12, 1_000_001),
+                _ => put_u32(&mut state.info, 0x30 + 5 * 0x180 + 4, 8),
+            }
+            if case == 3 {
+                put_u32(&mut state.info, 0x30 + 31 * 0x180 + 4, 16);
+            }
+        }
+        assert!(matches!(
+            capture(&fake),
+            Err(RmError::InvalidResponse { .. })
+        ));
+        assert!(fake.0.borrow().queries.iter().all(|q| q.0 != MEASURE_FREQ));
+        assert_eq!(fake.0.borrow().freed, [3, 2, 1]);
     }
-    assert_eq!(
-        ReadProfile::for_driver("610.57.04").unwrap(),
-        ReadProfile::R610
-    );
-    assert_eq!(
-        ReadProfile::for_driver("615.78.08").unwrap(),
-        ReadProfile::R615Candidate
-    );
 }
 
 #[test]
@@ -257,7 +260,7 @@ fn slot_masks_and_domain_ids_are_distinct_and_signed_units_are_exact() {
     let fake = Fake::new();
     let snapshot = capture(&fake).unwrap();
     assert_eq!(snapshot.domain_mask, (1 << 5) | (1 << 31));
-    assert_eq!(snapshot.profile, ReadProfile::R615Candidate);
+    assert_eq!(snapshot.profile, ControlLayout::V35);
     assert_eq!(
         (snapshot.domains[0].slot, snapshot.domains[0].id),
         (5, Some(1))
@@ -328,21 +331,15 @@ fn raw_responses_are_retained_without_reconstructing_reserved_bytes() {
 }
 
 #[test]
-fn unknown_and_legacy_types_remain_opaque_even_with_plausible_fields() {
+fn unknown_and_legacy_types_block_measurements_even_with_plausible_fields() {
     for object_type in [0, 0x0b, 0xff] {
         let fake = Fake::new();
         fake.0.borrow_mut().info[0x30 + 5 * 0x180] = object_type;
-        let snapshot = capture(&fake).unwrap();
-        let opaque = &snapshot.domains[0];
-        assert_eq!(opaque.object_type, object_type);
-        assert!(
-            opaque.id.is_none()
-                && opaque.offset_range_mhz.is_none()
-                && opaque.offsets.is_none()
-                && opaque.measured_khz.is_none()
-        );
-        assert_eq!(fake.0.borrow().queries.len(), 3);
-        assert_eq!(read_u32(&fake.0.borrow().queries[2].1, 0), 4);
+        assert!(matches!(
+            capture(&fake),
+            Err(RmError::InvalidResponse { .. })
+        ));
+        assert!(fake.0.borrow().queries.iter().all(|q| q.0 != MEASURE_FREQ));
     }
 }
 

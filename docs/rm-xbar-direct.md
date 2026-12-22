@@ -94,7 +94,8 @@ Loaded clocks, stability and physical voltages remain unverified.
 `xbar_msvdd_offset_mv` and `sys_msvdd_offset_mv`. Unavailable values are
 `null`. These fields describe configured requests.
 
-`info --advanced` additionally reports measured clocks and raw kHz and µV
-values on drivers 610.57.04, 615.78.08 and 620.85.02. The advanced
+`info --experimental` checks the live clock layout before measuring XBAR
+and SYS. It accepts compatible driver updates without a version allowlist.
+The JSON `advanced` object includes raw kHz and µV values. Its
 `write_support` field describes the read-only diagnostic query. Use
 `--dry-run` to check the direct writer on your installed driver.

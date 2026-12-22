@@ -2,7 +2,7 @@
 //!
 //! Layout reference: LACT PR #1158, Panchovix/LACT at
 //! 5deeab437eba50b88d06177a2839e0a1d37ee48f. License notice: src/rm/NOTICE.
-//! R615 and R620 are explicit read-only candidates.
+//! Validate the live layout before measuring clocks.
 
 use super::{
     client::Transport,
@@ -29,42 +29,6 @@ const _: () = {
     assert!(CONTROL_SIZE == CONTROL_HEADER + DOMAIN_COUNT * CONTROL_STRIDE);
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReadProfile {
-    R610,
-    R615Candidate,
-    R620Candidate,
-}
-
-impl ReadProfile {
-    pub(super) fn for_driver(version: &str) -> Result<Self, RmError> {
-        match version {
-            "610.57.04" => Ok(Self::R610),
-            "615.78.08" => Ok(Self::R615Candidate),
-            "620.85.02" => Ok(Self::R620Candidate),
-            _ => Err(RmError::UnsupportedDriver {
-                version: version.into(),
-            }),
-        }
-    }
-
-    pub(crate) fn driver_version(self) -> &'static str {
-        match self {
-            Self::R610 => "610.57.04",
-            Self::R615Candidate => "615.78.08",
-            Self::R620Candidate => "620.85.02",
-        }
-    }
-
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::R610 => "r610-v35-read-only",
-            Self::R615Candidate => "r615-v35-read-only-candidate",
-            Self::R620Candidate => "r620-v35-read-only-candidate",
-        }
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct Domain {
     pub slot: u8,
@@ -77,9 +41,9 @@ pub(crate) struct Domain {
 }
 
 #[derive(Debug)]
-pub(crate) struct Snapshot<P = ReadProfile> {
+pub(crate) struct Snapshot {
     pub(super) pci_id: Option<u32>,
-    pub profile: P,
+    pub profile: ControlLayout,
     pub identity: DeviceIdentity,
     pub instances: Instances,
     pub domain_mask: u32,
@@ -88,7 +52,7 @@ pub(crate) struct Snapshot<P = ReadProfile> {
     control_bytes: Vec<u8>,
 }
 
-impl<P> Snapshot<P> {
+impl Snapshot {
     pub(super) fn raw_info(&self) -> &[u8] {
         &self.info_bytes
     }
@@ -96,21 +60,17 @@ impl<P> Snapshot<P> {
         &self.control_bytes
     }
 }
-pub(crate) fn discover(device: NvmlDevice) -> Result<Snapshot, RmError> {
+pub(crate) fn discover(device: NvmlDevice) -> Result<(String, Snapshot), RmError> {
     let driver = nvml::system_get_driver_version().map_err(|source| RmError::Nvml {
         query: "driver version",
         source,
     })?;
-    discover_with_driver(&driver, || MappedDevice::open(device))
+    let snapshot = discover_mapped(MappedDevice::open(device)?)?;
+    Ok((driver, snapshot))
 }
 
-fn discover_with_driver<T: Transport>(
-    version: &str,
-    open: impl FnOnce() -> Result<MappedDevice<T>, RmError>,
-) -> Result<Snapshot, RmError> {
-    let profile = ReadProfile::for_driver(version)?;
-    let device = open()?;
-    let result = inspect(&device, profile);
+fn discover_mapped<T: Transport>(device: MappedDevice<T>) -> Result<Snapshot, RmError> {
+    let result = inspect_live(&device);
     let cleanup = device.client.close();
     match (result, cleanup) {
         (Ok(snapshot), Ok(())) => Ok(snapshot),
@@ -124,16 +84,22 @@ fn discover_with_driver<T: Transport>(
 
 /// Layout evidence for reads only. A compatible GET does not qualify SET.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ControlLayout {
+pub(crate) enum ControlLayout {
     V35,
+}
+
+impl ControlLayout {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::V35 => "v35",
+        }
+    }
 }
 
 pub(in crate::rm) mod direct;
 
-pub(super) fn inspect_live<T: Transport>(
-    device: &MappedDevice<T>,
-) -> Result<Snapshot<ControlLayout>, RmError> {
-    inspect_group(device, true, classify_live)
+pub(super) fn inspect_live<T: Transport>(device: &MappedDevice<T>) -> Result<Snapshot, RmError> {
+    inspect_group(device, true)
 }
 
 fn classify_live(
@@ -175,23 +141,14 @@ pub(crate) fn configured_offsets(device: NvmlDevice) -> Option<[Option<Offsets>;
 }
 
 fn read_offsets<T: Transport>(device: &MappedDevice<T>) -> Option<[Option<Offsets>; 2]> {
-    let snapshot = inspect_group(device, false, classify_live).ok()?;
+    let snapshot = inspect_group(device, false).ok()?;
     Some([1, 2].map(|id| snapshot.domains.iter().find(|d| d.id == Some(id))?.offsets))
 }
 
-pub(super) fn inspect<T: Transport>(
+fn inspect_group<T: Transport>(
     device: &MappedDevice<T>,
-    profile: ReadProfile,
-) -> Result<Snapshot, RmError> {
-    inspect_group(device, true, |_, _, _| Ok(profile))
-}
-
-fn inspect_group<T: Transport, P>(
-    device: &MappedDevice<T>,
-
     measure_clocks: bool,
-    classify: impl FnOnce(&[u8], &[u8], &[Domain]) -> Result<P, RmError>,
-) -> Result<Snapshot<P>, RmError> {
+) -> Result<Snapshot, RmError> {
     let mut info = vec![0; INFO_SIZE];
     query(device, Query::Info, &mut info)?;
     let (mask, mut domains) = decode_info(&info)?;
@@ -200,7 +157,7 @@ fn inspect_group<T: Transport, P>(
     control[4..8].copy_from_slice(&mask.to_le_bytes());
     query(device, Query::Control, &mut control)?;
     decode_control_for(mask, &mut domains, &control, device.pci_id)?;
-    let profile = classify(&info, &control, &domains)?;
+    let profile = classify_live(&info, &control, &domains)?;
     if measure_clocks {
         for domain in &mut domains {
             if let Some(id @ (1 | 2)) = domain.id {
@@ -326,8 +283,8 @@ fn decode_control_for(
 // A legacy call can update the GPC or memory frequency field. Only
 // acknowledge the exact requested value, with independent NVML readback.
 pub(super) fn check_legacy_changes(
-    before: &Snapshot<ControlLayout>,
-    fresh: &Snapshot<ControlLayout>,
+    before: &Snapshot,
+    fresh: &Snapshot,
     requested: [Option<i32>; 2],
 ) -> Result<(), RmError> {
     let mut allowed = before.raw_control().to_vec();

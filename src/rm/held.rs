@@ -173,7 +173,7 @@ impl<T: Transport, E: Environment> Held<T, E> {
         })
     }
 
-    fn checked_snapshot(&mut self) -> Result<Snapshot<clock_domains::ControlLayout>, RmError> {
+    fn checked_snapshot(&mut self) -> Result<Snapshot, RmError> {
         let before = self.environment.probe()?;
         self.check(&before)?;
         self.check_reset()?;
@@ -197,7 +197,7 @@ impl<T: Transport, E: Environment> Held<T, E> {
 #[derive(Debug)]
 pub(super) struct LiveObservation {
     pub driver: String,
-    pub snapshot: Snapshot<clock_domains::ControlLayout>,
+    pub snapshot: Snapshot,
 }
 
 pub(super) fn read_live<E: Environment>(environment: E) -> Result<LiveObservation, RmError> {
