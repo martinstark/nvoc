@@ -112,7 +112,7 @@ fn live_permit_requires_same_mapping_observer_and_fresh_full_group() {
                 1 => fake.0.borrow_mut().instances.gpu_id += 1,
                 2 => signals.pending.set(libc::POLLIN),
                 3 => fake.0.borrow_mut().control[0x38] ^= 1,
-                4 => held.invalidate_observer(),
+                4 => held.device.client.revoke_notifications(),
                 5 => {
                     let (mut other, other_fake, other_signals) = live_fixture(|_| {});
                     let _other_permit =

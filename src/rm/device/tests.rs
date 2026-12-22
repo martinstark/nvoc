@@ -330,7 +330,6 @@ fn maps_by_pci_and_allocates_correct_instances_independent_of_minor_or_order() {
         }
     );
     assert_eq!(device.identity.minor, 9);
-    assert_eq!(device.device_handle, 2);
     assert_eq!(device.subdevice_handle, 3);
     let state = fake.0.borrow();
     assert_eq!(

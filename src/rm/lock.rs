@@ -1,7 +1,9 @@
-use super::{model, StateError};
+//! Nonblocking per-GPU locks shared by NVML and RM writes.
+use sha2::{Digest, Sha256};
 use std::{
+    fmt,
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, Write},
+    io,
     os::{
         fd::AsRawFd,
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -9,8 +11,54 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Debug)]
+pub(super) enum StateError {
+    Io(io::Error),
+    Invalid(&'static str),
+    Busy,
+}
+
+impl From<io::Error> for StateError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl fmt::Display for StateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "state storage: {error}"),
+            Self::Invalid(reason) => write!(f, "invalid state: {reason}"),
+            Self::Busy => f.write_str("GPU busy, locked by another nvoc operation"),
+        }
+    }
+}
+
+fn validate_uuid(uuid: &str) -> Result<(), StateError> {
+    if !uuid.strip_prefix("GPU-").is_some_and(uuid_body) {
+        return Err(StateError::Invalid("physical GPU UUID required"));
+    }
+    Ok(())
+}
+
+fn uuid_body(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(i, b)| {
+            if [8, 13, 18, 23].contains(&i) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+// Share lock names with earlier builds, including the research branch.
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 pub(in crate::rm) struct Store {
-    directory: File,
+    _directory: File,
     anchored: PathBuf,
     owner: u32,
 }
@@ -22,6 +70,7 @@ pub(crate) struct LockedGpu<'a> {
     uuid: String,
     name: String,
 }
+
 fn effective_uid() -> u32 {
     // SAFETY: geteuid has no parameters and cannot fail.
     unsafe { libc::geteuid() }
@@ -80,19 +129,16 @@ impl Store {
         let parent = open_directory(parent)?;
         check_directory(&parent, owner, false)?;
         let path = PathBuf::from(format!("/proc/self/fd/{}/nvoc", parent.as_raw_fd()));
-        let created = match DirBuilder::new().mode(0o700).create(&path) {
-            Ok(()) => true,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+        match DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         };
         let directory = open_directory(&path)?;
         check_directory(&directory, owner, true)?;
-        if created {
-            parent.sync_all()?;
-        }
         let anchored = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
         Ok(Self {
-            directory,
+            _directory: directory,
             anchored,
             owner,
         })
@@ -113,11 +159,8 @@ impl Store {
     }
 
     pub(in crate::rm) fn lock(&self, uuid: &str) -> Result<LockedGpu<'_>, StateError> {
-        model::validate_uuid(uuid)?;
-        let name = format!(
-            "gpu-{}",
-            model::digest(uuid.to_ascii_lowercase().as_bytes())
-        );
+        validate_uuid(uuid)?;
+        let name = format!("gpu-{}", digest(uuid.to_ascii_lowercase().as_bytes()));
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -179,11 +222,12 @@ impl LockedGpu<'_> {
         }
         Ok(())
     }
+
     fn path(&self, suffix: &str) -> PathBuf {
         self.store.anchored.join(format!("{}{}", self.name, suffix))
     }
 
-    // Never overwrite an unresolved transaction from another nvoc build.
+    // Older experimental builds can leave pending restoration requests for this GPU.
     pub(in crate::rm) fn check_journals(&self) -> Result<(), StateError> {
         self.check_owner()?;
         for suffix in [
@@ -206,28 +250,7 @@ impl LockedGpu<'_> {
         }
         Ok(())
     }
-
-    pub(in crate::rm) fn record_offset(
-        &self,
-        phase: &str,
-        before: &[u8],
-        expected: &[u8],
-    ) -> Result<(), StateError> {
-        self.check_owner()?;
-        let mut file = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(self.path(".xbar.jsonl"))?;
-        check_file(&file, self.store.owner)?;
-        let mut entry = serde_json::to_vec(&serde_json::json!({
-            "uuid": self.uuid, "pid":std::process::id(), "phase":phase,
-            "before":model::digest(before), "expected":model::digest(expected)
-        }))?;
-        entry.push(b'\n');
-        file.write_all(&entry)?;
-        file.sync_all()?;
-        self.store.directory.sync_all().map_err(StateError::from)
-    }
 }
+
+#[cfg(test)]
+mod tests;

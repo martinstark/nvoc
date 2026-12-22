@@ -26,9 +26,8 @@ Copyright (c) 2005-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 Copyright (c) 2001-2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 Copyright (c) 2002-2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-Clock-domain layout research in clock_domains.rs, the candidate SET adapter in
-held/setter.rs, and their synthetic fixtures
-is based on LACT PR #1158, Panchovix/LACT revision
+The clock-domain layout in clock_domains.rs, the SET adapter in
+held/setter/live.rs, and their synthetic fixtures are based on LACT PR #1158, Panchovix/LACT revision
 5deeab437eba50b88d06177a2839e0a1d37ee48f:
 
 lact-daemon/src/server/gpu_controller/nvidia/driver.rs

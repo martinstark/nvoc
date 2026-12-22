@@ -4,7 +4,6 @@ use crate::rm::{
     client::Client,
     device::{DeviceIdentity, Instances, MappedDevice, PciAddress},
     lifecycle::ClockSample,
-    snapshot::model::HostContext,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -176,10 +175,6 @@ impl Environment for Env {
             pci_id: state.pci_id,
             driver: state.driver.clone(),
             identity: state.identity.clone(),
-            host: HostContext {
-                boot_id: "00000000-0000-0000-0000-000000000001".into(),
-                kernel_release: "test-kernel".into(),
-            },
             clock: ClockSample {
                 before: Duration::from_nanos(time),
                 boot: Duration::from_nanos(time + 5)
@@ -260,7 +255,6 @@ fn fixture(change: impl FnOnce(&mut State)) -> (Held<Fake, Env>, Fake) {
         client,
         identity: fake.0.borrow().identity.clone(),
         instances: fake.0.borrow().instances,
-        device_handle,
         subdevice_handle,
     };
     let mut env = Env(fake.clone());

@@ -214,11 +214,8 @@ fn setup_binds_fixed_dataless_events_then_polls_and_tears_down_before_device_obj
     let (mut client, fake) = fixture();
     fake.0.borrow_mut().mutate_event_data = true;
     start(&mut client, &fake).unwrap();
-    let report = client.notification_report().unwrap();
-    assert_eq!(report.state, State::Armed);
-    let json = serde_json::to_value(report).unwrap();
-    assert_eq!(json["qualification"], "unqualified");
-    assert_eq!(json["write_support"], "disabled");
+    let observer = client.observer().unwrap();
+    assert_eq!(observer.state, State::Armed);
     assert_eq!(
         fake.0.borrow().calls[3..6],
         [
@@ -233,7 +230,7 @@ fn setup_binds_fixed_dataless_events_then_polls_and_tears_down_before_device_obj
     );
     assert_eq!(fake.0.borrow().calls[17], Call::Poll);
     client.stop_notifications().unwrap();
-    assert_eq!(client.notification_report().unwrap().state, State::Closed);
+    assert_eq!(client.observer().unwrap().state, State::Closed);
     let calls = fake.0.borrow().calls.clone();
     let tail: Vec<_> = NOTIFICATIONS
         .into_iter()
@@ -262,15 +259,8 @@ fn every_setup_failure_cleans_partial_resources_and_consumes_the_attempt() {
             .failures
             .insert(step, Failure::Os(libc::EIO));
         assert!(start(&mut client, &fake).is_err(), "step {step}");
-        let report = client.notification_report().unwrap();
-        assert_eq!(report.state, State::Closed);
-        assert!(report.revoked_by.is_some());
-        let report = serde_json::to_value(report).unwrap();
-        assert!(report["records"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|record| record["os_errno"] == libc::EIO));
+        let observer = client.observer().unwrap();
+        assert_eq!(observer.state, State::Closed);
         assert!(!fake.0.borrow().source_alive);
         let before = fake.0.borrow().calls.len();
         assert!(start(&mut client, &fake).is_err());
@@ -325,10 +315,7 @@ fn readiness_initially_or_after_setup_is_permanent_even_when_poll_consumes_it() 
                 client.poll_notifications(Duration::ZERO).unwrap(),
                 State::Revoked
             );
-            assert_eq!(
-                client.notification_report().unwrap().revoked_by,
-                Some(Revocation::Readiness { revents: mask })
-            );
+            assert_eq!(client.observer().unwrap().state, State::Revoked);
             let before = fake.0.borrow().calls.len();
             assert_eq!(
                 client.poll_notifications(Duration::ZERO).unwrap(),
@@ -353,10 +340,7 @@ fn polling_errors_including_interruption_latch_and_keep_the_original_errno() {
         assert!(
             matches!(client.poll_notifications(Duration::ZERO),Err(RmError::Environment{source,..}) if source.raw_os_error()==Some(errno))
         );
-        assert_eq!(
-            client.notification_report().unwrap().revoked_by,
-            Some(Revocation::PollError)
-        );
+        assert_eq!(client.observer().unwrap().state, State::Revoked);
         assert_eq!(
             client.poll_notifications(Duration::ZERO).unwrap(),
             State::Revoked
@@ -398,12 +382,6 @@ fn setup_driver_statuses_are_distinct_from_os_errors() {
             )),
             _ => unreachable!(),
         }
-        let report = serde_json::to_value(client.notification_report().unwrap()).unwrap();
-        assert!(report["records"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|record| record["driver_status"] == 0x56 && record["os_errno"].is_null()));
         client.close().unwrap();
     }
 }
@@ -424,16 +402,6 @@ fn setup_and_multiple_cleanup_errors_are_all_preserved_without_retrying_frees() 
         matches!(error, RmError::OperationAndCleanup { operation, cleanup }
         if matches!(*operation, RmError::ControlFailed { command: SET_NOTIFICATION, status: 0x1f })
         && matches!(cleanup.as_ref(), RmError::Cleanup { errors } if errors.len() == 3))
-    );
-    let report = serde_json::to_value(client.notification_report().unwrap()).unwrap();
-    assert_eq!(
-        report["records"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|record| !record["error"].is_null())
-            .count(),
-        4
     );
     assert!(!fake.0.borrow().source_alive);
     let before = fake.0.borrow().calls.len();
@@ -457,10 +425,18 @@ fn teardown_attempts_all_stages_and_retains_os_and_driver_failures() {
         fake.0.borrow_mut().failures.insert(base + offset, failure);
     }
     let error = client.stop_notifications().unwrap_err();
-    assert!(matches!(error,RmError::Cleanup{errors} if errors.len()==3));
-    let report = serde_json::to_value(client.notification_report().unwrap()).unwrap();
-    assert!(report.to_string().contains("\"driver_status\":31"));
-    assert!(report.to_string().contains("\"driver_status\":86"));
+    let RmError::Cleanup { errors } = error else {
+        panic!("expected cleanup errors")
+    };
+    assert_eq!(errors.len(), 3);
+    assert!(matches!(
+        errors[1],
+        RmError::FreeFailed { status: 0x1f, .. }
+    ));
+    assert!(matches!(
+        errors[2],
+        RmError::EventIoctlFailed { status: 0x56, .. }
+    ));
     assert!(!fake.0.borrow().source_alive);
     let before = fake.0.borrow().calls.len();
     client.close().unwrap();
@@ -512,10 +488,28 @@ fn drop_performs_cleanup_but_foreign_process_use_and_cleanup_dispatch_nothing() 
     let count = fake.0.borrow().calls.len();
     client.simulate_inherited_owner();
     assert!(client.poll_notifications(Duration::ZERO).is_err());
-    assert_eq!(
-        client.notification_report().unwrap().revoked_by,
-        Some(Revocation::ForeignProcess)
-    );
+    assert_eq!(client.observer().unwrap().state, State::Revoked);
     assert!(client.close().is_err());
     assert_eq!(&fake.0.borrow().calls[count..], [Call::DropSource]);
+}
+
+#[test]
+fn permits_cannot_keep_a_revoked_or_dropped_observer_alive() {
+    let (mut client, fake) = fixture();
+    start(&mut client, &fake).unwrap();
+    let binding = || client.observer().unwrap().binding(1, 3, 2).unwrap();
+    assert!(client.observer().unwrap().binding(1, 3, 0).is_none());
+    let lease = binding();
+    assert!(lease.same(&binding()));
+    client.revoke_notifications();
+    assert!(!lease.same(&lease));
+    assert!(client.observer().unwrap().binding(1, 3, 2).is_none());
+    client.close().unwrap();
+
+    let (mut client, fake) = fixture();
+    start(&mut client, &fake).unwrap();
+    let replacement = client.observer().unwrap().binding(1, 3, 2).unwrap();
+    assert!(!lease.same(&replacement));
+    drop(client);
+    assert!(!replacement.same(&replacement));
 }

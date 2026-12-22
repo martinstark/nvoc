@@ -6,7 +6,6 @@ use super::{
     device::{DeviceIdentity, MappedDevice},
     lifecycle::{invalidated, ClockGuard, ClockSample},
     notifications::State as NotificationState,
-    snapshot::model::HostContext,
     RmError, Snapshot,
 };
 use std::time::Duration;
@@ -21,7 +20,6 @@ pub(super) struct Probe {
     pub pci_id: Option<u32>,
     pub driver: String,
     pub identity: DeviceIdentity,
-    pub host: HostContext,
     pub clock: ClockSample,
 }
 
@@ -36,7 +34,6 @@ pub(super) struct Held<T: Transport, E: Environment> {
     clock: ClockGuard,
     info: Option<Vec<u8>>,
     reset_supported: Option<bool>,
-    valid: bool,
 }
 
 impl<T: Transport, E: Environment> Held<T, E> {
@@ -46,21 +43,12 @@ impl<T: Transport, E: Environment> Held<T, E> {
         let root = self.device.client.root_handle();
         let subdevice = self.device.subdevice_handle;
         let instance = self.device.instances.subdevice;
-        if !self.valid
-            || !self
-                .device
-                .client
-                .notification_report()
-                .is_some_and(|report| report.observes(root, subdevice, instance))
-        {
-            return Err(invalidated("held observer binding unavailable"));
-        }
         let lease = self
             .device
             .client
-            .notification_lease()
-            .filter(|lease| lease.active())
-            .ok_or_else(|| invalidated("held observer lease unavailable"))?;
+            .observer()
+            .and_then(|observer| observer.binding(root, subdevice, instance))
+            .ok_or_else(|| invalidated("held observer binding unavailable"))?;
         Ok((lease, root, subdevice, instance))
     }
 
@@ -69,11 +57,6 @@ impl<T: Transport, E: Environment> Held<T, E> {
         self.observed_binding().map(|_| ())
     }
 
-    #[cfg(test)]
-    pub(super) fn invalidate_observer(&mut self) {
-        self.valid = false;
-        self.device.client.invalidate_notifications();
-    }
     pub(super) fn from_parts(
         mut device: MappedDevice<T>,
         environment: E,
@@ -89,7 +72,6 @@ impl<T: Transport, E: Environment> Held<T, E> {
             clock,
             info: None,
             reset_supported: None,
-            valid: true,
         }
     }
 
@@ -97,8 +79,8 @@ impl<T: Transport, E: Environment> Held<T, E> {
         let final_check = if self
             .device
             .client
-            .notification_report()
-            .is_some_and(|report| report.state == NotificationState::Armed)
+            .observer()
+            .is_some_and(|observer| observer.state == NotificationState::Armed)
         {
             self.check_notifications()
         } else {
@@ -109,7 +91,7 @@ impl<T: Transport, E: Environment> Held<T, E> {
     }
 
     fn check_notifications(&mut self) -> Result<(), RmError> {
-        if self.device.client.notification_report().is_none() {
+        if self.device.client.observer().is_none() {
             return Ok(());
         }
         if self.device.client.poll_notifications(Duration::ZERO)? != NotificationState::Armed {
@@ -122,11 +104,8 @@ impl<T: Transport, E: Environment> Held<T, E> {
         if probe.driver != self.initial.driver {
             return Err(invalidated("driver version changed"));
         }
-        if probe.pci_id != self.initial.pci_id
-            || probe.identity != self.initial.identity
-            || probe.host != self.initial.host
-        {
-            return Err(invalidated("GPU or host context changed"));
+        if probe.pci_id != self.initial.pci_id || probe.identity != self.initial.identity {
+            return Err(invalidated("GPU identity changed"));
         }
         self.clock.observe(probe.clock)?;
         self.device.recheck(&probe.identity)

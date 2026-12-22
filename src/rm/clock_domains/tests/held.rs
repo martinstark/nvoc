@@ -2,7 +2,6 @@ use super::*;
 use crate::rm::{
     held::{Environment, Probe},
     lifecycle::ClockSample,
-    snapshot::model::HostContext,
 };
 use std::time::Duration;
 
@@ -29,10 +28,6 @@ impl Environment for Env {
             pci_id: None,
             driver: "615.78.08".into(),
             identity: self.identity.clone(),
-            host: HostContext {
-                boot_id: "00000000-0000-0000-0000-000000000001".into(),
-                kernel_release: "test-kernel".into(),
-            },
             clock: ClockSample {
                 before: Duration::from_nanos(base),
                 boot: Duration::from_nanos(base + 5),
@@ -46,10 +41,7 @@ impl Environment for Env {
 
 #[test]
 fn experimental_layout_uses_live_bytes_and_keeps_observed_identity() {
-    for (driver, kernel, uuid) in [
-        ("615.78.08", "kernel-a", "GPU-a"),
-        ("999.22", "kernel-b", "GPU-b"),
-    ] {
+    for (driver, uuid) in [("615.78.08", "GPU-a"), ("999.22", "GPU-b")] {
         let fake = Fake::new();
         let mut device = mapped(&fake);
         device.identity.uuid = uuid.into();
@@ -58,7 +50,6 @@ fn experimental_layout_uses_live_bytes_and_keeps_observed_identity() {
             count: 0,
             change: Box::new(move |_, probe| {
                 probe.driver = driver.into();
-                probe.host.kernel_release = kernel.into();
             }),
             fail: None,
         };
@@ -119,9 +110,7 @@ fn experimental_layout_rejects_unknown_or_ambiguous_groups_before_planning() {
 fn preview_subprocess() {
     const CASE: &str = "NVOC_PREVIEW_FIXTURE_CASE";
     if let Ok(case) = std::env::var(CASE) {
-        use crate::rm::{
-            held::read_live_with, preview::describe, snapshot::store::RUNTIME_OPENS, Installed,
-        };
+        use crate::rm::{held::read_live_with, lock::RUNTIME_OPENS, preview::describe, Installed};
         let mut args = vec![
             "nvoc",
             "--experimental",

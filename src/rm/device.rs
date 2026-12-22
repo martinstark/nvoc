@@ -168,8 +168,6 @@ pub(super) struct MappedDevice<T: Transport = super::client::IoctlTransport> {
     pub client: Client<T>,
     pub identity: DeviceIdentity,
     pub instances: Instances,
-    #[allow(dead_code)] // Retained for later device-level queries.
-    pub device_handle: u32,
     pub subdevice_handle: u32,
 }
 
@@ -221,9 +219,9 @@ impl<T: Transport> MappedDevice<T> {
             let subdevice_handle = unsafe {
                 client.allocate(device_handle, abi::NV20_SUBDEVICE_0, &mut subdevice_params)
             }?;
-            Ok((instances, device_handle, subdevice_handle))
+            Ok((instances, subdevice_handle))
         })();
-        let (instances, device_handle, subdevice_handle) = match result {
+        let (instances, subdevice_handle) = match result {
             Ok(parts) => parts,
             Err(operation) => {
                 return match client.close() {
@@ -240,7 +238,6 @@ impl<T: Transport> MappedDevice<T> {
             client,
             identity,
             instances,
-            device_handle,
             subdevice_handle,
         })
     }

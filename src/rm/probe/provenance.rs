@@ -11,8 +11,6 @@ use libloading::{
     os::unix::{Library as UnixLibrary, RTLD_LOCAL, RTLD_NOW},
     Library,
 };
-use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File, Metadata, OpenOptions},
@@ -29,7 +27,7 @@ use std::{
 
 const MAX_OBJECT: u64 = 512 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FileTag {
     pub device: u64,
     pub inode: u64,
@@ -75,16 +73,6 @@ impl FileTag {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(super) struct ObjectRecord {
-    pub file: FileTag,
-    pub sha256: String,
-    pub build_id: String,
-    pub elf_type: u16,
-    pub scope: &'static str,
-}
-
-#[derive(Serialize)]
 pub(super) struct Resolved {
     pub address: u64,
     pub file_offset: u64,
@@ -98,43 +86,8 @@ pub(super) struct VerifiedLibrary {
     owner: u32,
     elf: elf::Elf,
     bias: u64,
-    pub(super) record: ObjectRecord,
+    tag: FileTag,
     pub(super) symbols: BTreeMap<&'static str, Resolved>,
-}
-
-fn hash(file: &File, length: u64) -> Result<String> {
-    let mut hasher = Sha256::new();
-    let mut offset = 0;
-    let mut buffer = [0u8; 32768];
-    while offset < length {
-        let size = (length - offset).min(buffer.len() as u64) as usize;
-        file.read_exact_at(&mut buffer[..size], offset)?;
-        hasher.update(&buffer[..size]);
-        offset += size as u64;
-    }
-    if file.read_at(&mut [0], length)? != 0 {
-        return Err(Error::Refused("object grew during hashing"));
-    }
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
-fn fingerprint(file: &File) -> Result<(ObjectRecord, elf::Elf)> {
-    let before = FileTag::read(&file.metadata()?)?;
-    let elf = elf::Elf::read(file, before.bytes)?;
-    let sha256 = hash(file, before.bytes)?;
-    if FileTag::read(&file.metadata()?)? != before {
-        return Err(Error::Refused("object changed while fingerprinting"));
-    }
-    Ok((
-        ObjectRecord {
-            file: before,
-            sha256,
-            build_id: elf.build_id.clone(),
-            elf_type: elf.kind,
-            scope: "retained_backing_file_and_loaded_build_id",
-        },
-        elf,
-    ))
 }
 
 fn current_maps() -> Result<Vec<maps::Mapping>> {
@@ -258,32 +211,12 @@ fn loaded_id(elf: &elf::Elf, tag: &FileTag, mappings: &ObjectMaps, bias: u64) ->
 mod installed;
 impl VerifiedLibrary {
     /// # Safety
-    /// The reviewed file and its dependencies/ELF constructors must be trusted code.
-    /// Hash equality establishes correspondence, not code authenticity or ABI correctness.
-    #[cfg(test)]
-    pub(super) unsafe fn open(
-        path: &Path,
-        expected_sha256: &str,
-        names: &[&'static str],
-    ) -> Result<Self> {
-        // SAFETY: the caller vouches for the pinned object and dependencies.
-        unsafe {
-            Self::open_checked(path, names, |record| {
-                if record.sha256 != expected_sha256 {
-                    return Err(Error::Refused("library type or reviewed hash mismatch"));
-                }
-                Ok(())
-            })
-        }
-    }
-
-    /// # Safety
     /// The check must establish trust in the retained object before dlopen.
     /// The caller also trusts its ABI, dependencies and loader environment.
     unsafe fn open_checked(
         path: &Path,
         names: &[&'static str],
-        check: impl FnOnce(&ObjectRecord) -> Result<()>,
+        check: impl FnOnce(&FileTag) -> Result<()>,
     ) -> Result<Self> {
         if !path.is_absolute() || path.as_os_str().as_bytes().len() > 4096 {
             return Err(Error::Refused("explicit absolute library file required"));
@@ -297,14 +230,17 @@ impl VerifiedLibrary {
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(format!("/proc/self/fd/{}", path_handle.as_raw_fd()))?;
-        let (record, elf) = fingerprint(&file)?;
-        if tag != record.file {
+        if FileTag::read(&file.metadata()?)? != tag {
             return Err(Error::Refused("library backing file changed while opening"));
         }
-        if record.elf_type != 3 {
-            return Err(Error::Refused("library type or reviewed hash mismatch"));
+        let elf = elf::Elf::read(&file, tag.bytes)?;
+        if elf.kind != 3 {
+            return Err(Error::Refused("expected an ELF shared object"));
         }
-        check(&record)?;
+        if FileTag::read(&file.metadata()?)? != tag {
+            return Err(Error::Refused("library changed while reading ELF headers"));
+        }
+        check(&tag)?;
         let mut image = Self {
             library: None,
             file: Some(file),
@@ -312,7 +248,7 @@ impl VerifiedLibrary {
             owner: std::process::id(),
             elf,
             bias: 0,
-            record,
+            tag,
             symbols: BTreeMap::new(),
         };
         let fd_path = PathBuf::from(format!(
@@ -326,7 +262,7 @@ impl VerifiedLibrary {
                 .into(),
         );
         image.check_owner()?;
-        let mappings = ObjectMaps::read(image.file.as_ref().unwrap(), &image.record.file)?;
+        let mappings = ObjectMaps::read(image.file.as_ref().unwrap(), &image.tag)?;
         let mut bias = None;
         for &name in names {
             // SAFETY: dlsym address lookup only; library remains owned and no symbol is invoked.
@@ -340,8 +276,7 @@ impl VerifiedLibrary {
             .map_err(|error| {
                 Error::Detail(format!("cannot bind reviewed symbol {name}: {error}"))
             })?;
-            let (symbol, found) =
-                resolved(&image.elf, &image.record.file, &mappings, *address as u64)?;
+            let (symbol, found) = resolved(&image.elf, &image.tag, &mappings, *address as u64)?;
             if bias.is_some_and(|previous| previous != found) || image.symbols.contains_key(name) {
                 return Err(Error::Refused("symbols do not bind one object allocation"));
             }
@@ -368,21 +303,21 @@ impl VerifiedLibrary {
                 .as_ref()
                 .ok_or(Error::Refused("object descriptor unavailable"))?
                 .metadata()?,
-        )? != self.record.file
-            || FileTag::read(&fs::symlink_metadata(&self.path)?)? != self.record.file
+        )? != self.tag
+            || FileTag::read(&fs::symlink_metadata(&self.path)?)? != self.tag
         {
             return Err(Error::Refused(
                 "loaded object was changed, deleted or replaced",
             ));
         }
-        let mappings = ObjectMaps::read(self.file.as_ref().unwrap(), &self.record.file)?;
+        let mappings = ObjectMaps::read(self.file.as_ref().unwrap(), &self.tag)?;
         for symbol in self.symbols.values() {
-            let (_, bias) = resolved(&self.elf, &self.record.file, &mappings, symbol.address)?;
+            let (_, bias) = resolved(&self.elf, &self.tag, &mappings, symbol.address)?;
             if bias != self.bias {
                 return Err(Error::Refused("loaded object allocation changed"));
             }
         }
-        if loaded_id(&self.elf, &self.record.file, &mappings, self.bias)? != self.record.build_id {
+        if loaded_id(&self.elf, &self.tag, &mappings, self.bias)? != self.elf.build_id {
             return Err(Error::Refused("loaded and backing build IDs differ"));
         }
         if FileTag::read(
@@ -391,7 +326,7 @@ impl VerifiedLibrary {
                 .as_ref()
                 .ok_or(Error::Refused("object descriptor unavailable"))?
                 .metadata()?,
-        )? != self.record.file
+        )? != self.tag
         {
             return Err(Error::Refused("object changed during verification"));
         }

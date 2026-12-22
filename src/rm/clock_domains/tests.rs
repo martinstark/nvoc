@@ -205,7 +205,6 @@ fn mapped(fake: &Fake) -> MappedDevice<Fake> {
     MappedDevice {
         pci_id: Some(0x2b85_10de),
         client,
-        device_handle: device,
         subdevice_handle: subdevice,
         identity: DeviceIdentity {
             uuid: "GPU-fixture".into(),

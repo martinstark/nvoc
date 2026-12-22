@@ -13,9 +13,7 @@ use std::{
 use super::{
     abi::{self, AllocParams, ControlParams, FreeParams, RegisterFdParams},
     error::RmError,
-    notifications::{
-        EventSource, Observer, Report as NotificationReport, State as NotificationState,
-    },
+    notifications::{EventSource, Observer, State as NotificationState},
 };
 use std::time::Duration;
 
@@ -96,7 +94,6 @@ pub(super) struct Client<T: Transport = IoctlTransport> {
     devices: Vec<OwnedFd>,
     transport: T,
     notifications: Option<Observer>,
-    notification_report: Option<NotificationReport>,
     notification_attempted: bool,
 }
 
@@ -114,7 +111,6 @@ impl<T: Transport> Client<T> {
             devices: Vec::new(),
             transport,
             notifications: None,
-            notification_report: None,
             notification_attempted: false,
         };
         let mut params = AllocParams {
@@ -272,9 +268,8 @@ impl<T: Transport> Client<T> {
         self.notification_attempted = true;
         let mut observer = Observer::new(self.root_handle(), subdevice, instance);
         if let Err(operation) = observer.setup(self, open) {
-            observer.setup_failed();
             let cleanup = observer.close(self);
-            self.notification_report = Some(observer.report.clone());
+            self.notifications = Some(observer);
             return match cleanup {
                 Ok(()) => Err(operation),
                 Err(cleanup) => Err(RmError::OperationAndCleanup {
@@ -287,25 +282,13 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
-    pub(super) fn notification_report(&self) -> Option<&NotificationReport> {
-        self.notifications
-            .as_ref()
-            .map(|observer| &observer.report)
-            .or(self.notification_report.as_ref())
+    pub(super) fn observer(&self) -> Option<&Observer> {
+        self.notifications.as_ref()
     }
 
-    pub(super) fn notification_lease(&self) -> Option<super::notifications::Lease> {
-        self.notifications.as_ref().map(Observer::lease)
-    }
-
-    #[cfg(test)]
-    pub(super) fn invalidate_notifications(&mut self) {
-        self.revoke_notifications(super::notifications::Revocation::ContextLost);
-    }
-
-    pub(super) fn revoke_notifications(&mut self, reason: super::notifications::Revocation) {
+    pub(super) fn revoke_notifications(&mut self) {
         if let Some(observer) = self.notifications.as_mut() {
-            observer.revoke(reason);
+            observer.revoke();
         }
     }
 
@@ -314,9 +297,7 @@ impl<T: Transport> Client<T> {
         timeout: Duration,
     ) -> Result<NotificationState, RmError> {
         if let Err(error) = self.check_owner() {
-            if let Some(observer) = self.notifications.as_mut() {
-                observer.revoke(super::notifications::Revocation::ForeignProcess);
-            }
+            self.revoke_notifications();
             return Err(error);
         }
         self.notifications
@@ -334,7 +315,7 @@ impl<T: Transport> Client<T> {
 
     pub(super) fn stop_notifications(&mut self) -> Result<(), RmError> {
         if let Err(error) = self.check_owner() {
-            self.revoke_notifications(super::notifications::Revocation::ForeignProcess);
+            self.revoke_notifications();
             return Err(error);
         }
         let Some(mut observer) = self.notifications.take() else {
