@@ -9,6 +9,7 @@ use super::{
     device::{DeviceIdentity, Instances, MappedDevice},
     error::RmError,
 };
+use crate::gpu::domain::Offsets;
 use crate::nvml::{self, NvmlDevice};
 
 const GET_INFO: u32 = 0x2080_9019;
@@ -62,12 +63,6 @@ impl ReadProfile {
             Self::R620Candidate => "r620-v35-read-only-candidate",
         }
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Offsets {
-    pub frequency_khz: i32,
-    pub msvdd_request_uv: i32,
 }
 
 #[derive(Debug)]
@@ -172,24 +167,16 @@ fn classify_live(
 }
 
 /// Ordinary info uses one group, without measurements or an observer.
-pub(crate) fn configured_offsets(device: NvmlDevice) -> Option<[Option<(i32, i32)>; 2]> {
+pub(crate) fn configured_offsets(device: NvmlDevice) -> Option<[Option<Offsets>; 2]> {
     let mapped = MappedDevice::open(device).ok()?;
     let result = read_offsets(&mapped);
     mapped.client.close().ok()?;
     result
 }
 
-fn read_offsets<T: Transport>(device: &MappedDevice<T>) -> Option<[Option<(i32, i32)>; 2]> {
+fn read_offsets<T: Transport>(device: &MappedDevice<T>) -> Option<[Option<Offsets>; 2]> {
     let snapshot = inspect_group(device, false, classify_live).ok()?;
-    Some([1, 2].map(|id| {
-        let offsets = snapshot
-            .domains
-            .iter()
-            .find(|d| d.id == Some(id))?
-            .offsets
-            .as_ref()?;
-        Some((offsets.frequency_khz, offsets.msvdd_request_uv))
-    }))
+    Some([1, 2].map(|id| snapshot.domains.iter().find(|d| d.id == Some(id))?.offsets))
 }
 
 pub(super) fn inspect<T: Transport>(
@@ -322,15 +309,15 @@ fn decode_control_for(
                 "frequency-offset mode is not signed kHz",
             ));
         }
-        // Preserve the historical raw rail 1 reading for other domains and
-        // unknown devices. Only an explicit model mapping permits writes.
-        let at = match domain.id {
-            Some(1 | 2) => msvdd_field(pci_id).unwrap_or(20),
+        // An unmapped device has no identified MSVDD field.
+        let at = msvdd_field(pci_id).map(|field| match domain.id {
+            Some(1 | 2) => field,
             _ => 20,
-        };
+        });
         domain.offsets = Some(Offsets {
             frequency_khz: i32::from_le_bytes(entry[12..16].try_into().unwrap()),
-            msvdd_request_uv: i32::from_le_bytes(entry[at..at + 4].try_into().unwrap()),
+            msvdd_request_uv: at
+                .map(|at| i32::from_le_bytes(entry[at..at + 4].try_into().unwrap())),
         });
     }
     Ok(())

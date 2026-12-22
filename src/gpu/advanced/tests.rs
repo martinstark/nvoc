@@ -250,3 +250,23 @@ fn failures_have_stable_categories_and_keep_combined_cleanup_details() {
     assert_eq!(failure.reason, "unsupported_driver");
     assert!(failure.message.contains("additionally, RM cleanup failed"));
 }
+
+#[test]
+fn unknown_rail_keeps_configured_frequency() {
+    let mut info = fixture();
+    info.0.as_mut().ok().unwrap().domains[0].msvdd_request_uv = None;
+    assert_eq!(
+        info.configured_offsets().unwrap()[0],
+        Some(Offsets {
+            frequency_khz: -1,
+            msvdd_request_uv: None,
+        })
+    );
+    assert!(info.render_human().contains("MSVDD request: n/a"));
+    let json: serde_json::Value = serde_json::from_str(&info.render_json()).unwrap();
+    assert_eq!(json["domains"][0]["frequency_offset_khz"], -1);
+    assert_eq!(
+        json["domains"][0].get("msvdd_request_uv"),
+        Some(&serde_json::Value::Null)
+    );
+}

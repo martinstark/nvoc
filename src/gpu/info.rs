@@ -45,10 +45,14 @@ pub fn collect_info(
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let values = values.or_else(|| crate::rm::configured_offsets(device));
     if let Some([xbar, sys]) = values {
-        snap.xbar_offset_mhz = xbar.map(|v| f64::from(v.0) / 1000.0);
-        snap.sys_offset_mhz = sys.map(|v| f64::from(v.0) / 1000.0);
-        snap.xbar_msvdd_offset_mv = xbar.map(|v| f64::from(v.1) / 1000.0);
-        snap.sys_msvdd_offset_mv = sys.map(|v| f64::from(v.1) / 1000.0);
+        snap.xbar_offset_mhz = xbar.map(|v| f64::from(v.frequency_khz) / 1000.0);
+        snap.sys_offset_mhz = sys.map(|v| f64::from(v.frequency_khz) / 1000.0);
+        snap.xbar_msvdd_offset_mv = xbar
+            .and_then(|v| v.msvdd_request_uv)
+            .map(|uv| f64::from(uv) / 1000.0);
+        snap.sys_msvdd_offset_mv = sys
+            .and_then(|v| v.msvdd_request_uv)
+            .map(|uv| f64::from(uv) / 1000.0);
     }
     Ok((snap, extra))
 }

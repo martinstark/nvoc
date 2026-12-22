@@ -10,7 +10,7 @@ group is replayed. No background process runs.
   group writes, including zero. Unreadable offsets appear as `n/a` in
   `nvoc info` and `null` in JSON.
 - If only the write interface is unrecognized, reads can still work.
-  Dry runs report the write blocker.
+  Dry runs report known write blockers and exit nonzero.
 - `reset --experimental` zeros supported XBAR and SYS frequency and voltage
   offsets, attempts all ordinary resets and rechecks the offsets.
   Any failure returns a nonzero exit status.
@@ -78,7 +78,7 @@ selected rail. A previous rail 1 request on GB205 will remain untouched.
 Voltage writes during apply or experimental reset require the v35 mask `0x1ff` with
 domain IDs `0,1,4,2,20,19,21,6,3` in slot order and the usual driver checks.
 No alternate rail is tried. Unknown models, including laptops, stay
-read-only for voltage. Their raw +20 readings may refer to another rail.
+read-only for voltage. Unmapped rails appear as `n/a` or JSON `null`.
 
 ## Hardware coverage
 

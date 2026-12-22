@@ -1,5 +1,6 @@
 //! Optional read-only RM information, kept separate from ordinary NVML collection.
 
+use super::domain::Offsets;
 use crate::{json, nvml::NvmlDevice};
 
 pub struct AdvancedInfo(Result<Details, Failure>);
@@ -60,11 +61,14 @@ struct Failure {
 }
 
 impl AdvancedInfo {
-    pub(super) fn configured_offsets(&self) -> Option<[Option<(i32, i32)>; 2]> {
+    pub(super) fn configured_offsets(&self) -> Option<[Option<Offsets>; 2]> {
         let details = self.0.as_ref().ok()?;
         Some([1, 2].map(|id| {
             let domain = details.domains.iter().find(|d| d.id == Some(id))?;
-            Some((domain.frequency_offset_khz?, domain.msvdd_request_uv?))
+            Some(Offsets {
+                frequency_khz: domain.frequency_offset_khz?,
+                msvdd_request_uv: domain.msvdd_request_uv,
+            })
         }))
     }
 }
@@ -121,7 +125,7 @@ impl From<crate::rm::Snapshot> for Details {
                     msvdd_request_uv: domain
                         .offsets
                         .as_ref()
-                        .map(|offsets| offsets.msvdd_request_uv),
+                        .and_then(|offsets| offsets.msvdd_request_uv),
                     measurement: match domain.measured_khz {
                         None => Measurement::NotRequested,
                         Some(Ok(frequency)) => Measurement::Value(frequency),

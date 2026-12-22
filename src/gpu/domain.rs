@@ -7,6 +7,13 @@
 use crate::constants::hardware;
 use crate::nvml::{self, NvmlDevice, Result};
 
+/// A known clock offset does not imply a known voltage rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Offsets {
+    pub frequency_khz: i32,
+    pub msvdd_request_uv: Option<i32>,
+}
+
 /// Power information for a GPU device
 #[derive(Debug, Clone)]
 pub struct PowerInfo {

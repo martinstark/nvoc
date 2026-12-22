@@ -145,7 +145,10 @@ impl Snapshot<ControlLayout> {
                 .as_ref()
                 .ok_or("offset encoding unavailable")?;
             let base = CONTROL_HEADER + domain.slot as usize * CONTROL_STRIDE;
-            if matches!(request, Request::Reset) && !qualified && current.msvdd_request_uv != 0 {
+            if matches!(request, Request::Reset)
+                && !qualified
+                && current.msvdd_request_uv != Some(0)
+            {
                 let skipped = format!("{name} msvdd offset: unchanged (read-only)");
                 plan.preview.push(skipped.clone());
                 plan.report.push(skipped);
@@ -156,7 +159,7 @@ impl Snapshot<ControlLayout> {
                     Field::Frequency => (
                         name.to_owned(),
                         "MHz",
-                        current.frequency_khz,
+                        Some(current.frequency_khz),
                         domain.offset_range_mhz.ok_or("driver range unavailable")?,
                         "driver range",
                     ),
@@ -186,6 +189,7 @@ impl Snapshot<ControlLayout> {
                         base + msvdd_field(self.pci_id).ok_or("missing voltage mapping")?
                     }
                 };
+                let old = old.ok_or("missing voltage mapping")?;
                 let action = if old == raw {
                     "no change"
                 } else {
@@ -223,7 +227,7 @@ impl Snapshot<ControlLayout> {
             let value = if field == Field::Frequency {
                 actual.frequency_khz
             } else {
-                actual.msvdd_request_uv
+                actual.msvdd_request_uv.ok_or("missing voltage mapping")?
             };
             if value != raw {
                 return Err("incorrect planned offset".into());
