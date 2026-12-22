@@ -13,6 +13,26 @@ pub type NvmlDevice = *mut c_void;
 /// NVML return codes
 pub type NvmlReturn = c_uint;
 
+/// nvmlPciInfo_t used by nvmlDeviceGetPciInfo_v3, not nvmlPciInfoExt_t.
+#[repr(C)]
+#[derive(Default)]
+pub struct NvmlPciInfo {
+    pub bus_id_legacy: [libc::c_char; 16],
+    pub domain: c_uint,
+    pub bus: c_uint,
+    pub device: c_uint,
+    pub pci_device_id: c_uint,
+    pub pci_subsystem_id: c_uint,
+    pub bus_id: [libc::c_char; 32],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<NvmlPciInfo>() == 68);
+    assert!(std::mem::align_of::<NvmlPciInfo>() == 4);
+    assert!(std::mem::offset_of!(NvmlPciInfo, domain) == 16);
+    assert!(std::mem::offset_of!(NvmlPciInfo, bus_id) == 36);
+};
+
 /// NVML clock types
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]

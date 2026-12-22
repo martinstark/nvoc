@@ -10,9 +10,11 @@ mod constants;
 mod gpu;
 mod json;
 mod nvml;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod rm;
 
 use cli::{ListFormat, Operation};
-use gpu::info::{collect_gpu_info, render_json, render_json_error, show_human};
+use gpu::info::{collect_info, render_json_error, render_json_with_advanced, show_human};
 use nvml::NvmlDevice;
 use nvml::NvmlError;
 
@@ -80,7 +82,7 @@ fn run_list(format: ListFormat) -> Result<(), AppError> {
     Ok(())
 }
 
-fn run_info(devices: &[(u32, NvmlDevice)], as_json: bool) -> bool {
+fn run_info(devices: &[(u32, NvmlDevice)], as_json: bool, advanced: bool) -> bool {
     let driver = gpu::driver_version().ok();
     let mut all_ok = true;
 
@@ -88,8 +90,10 @@ fn run_info(devices: &[(u32, NvmlDevice)], as_json: bool) -> bool {
         let mut entries: Vec<String> = Vec::with_capacity(devices.len());
         for &(idx, dev) in devices {
             match gpu::validation::validate_blackwell_architecture(dev) {
-                Ok(()) => match collect_gpu_info(dev, idx) {
-                    Ok(snap) => entries.push(render_json(&snap)),
+                Ok(()) => match collect_info(dev, idx, advanced) {
+                    Ok((snap, extra)) => {
+                        entries.push(render_json_with_advanced(&snap, extra.as_ref()));
+                    }
                     Err(e) => {
                         all_ok = false;
                         entries.push(render_json_error(idx, "unknown", e.user_message()));
@@ -117,8 +121,13 @@ fn run_info(devices: &[(u32, NvmlDevice)], as_json: bool) -> bool {
         }
         for &(idx, dev) in devices {
             match gpu::validation::validate_blackwell_architecture(dev) {
-                Ok(()) => match collect_gpu_info(dev, idx) {
-                    Ok(snap) => show_human(&snap),
+                Ok(()) => match collect_info(dev, idx, advanced) {
+                    Ok((snap, extra)) => {
+                        show_human(&snap);
+                        if let Some(extra) = extra {
+                            print!("{}", extra.render_human());
+                        }
+                    }
                     Err(e) => {
                         all_ok = false;
                         eprintln!("error[gpu {idx}]: {}", e.user_message());
@@ -160,11 +169,52 @@ where
     all_ok
 }
 
+fn ordinary_tuning(
+    device: NvmlDevice,
+    dry_run: bool,
+    operation: impl FnOnce() -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if !dry_run {
+        let uuid = nvml::device_get_uuid(device).map_err(|e| AppError::new("device", e))?;
+        return rm::with_gpu_lock(&uuid, |_| operation()).map_err(|e| AppError::msg("lock", e))?;
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = (device, dry_run);
+    operation()
+}
+
 fn run() -> Result<(), AppError> {
     let config = cli::Config::from_args().unwrap_or_else(|e| e.exit());
+    run_config(config, gpu::experimental::preview)
+}
 
+fn run_config(
+    config: cli::Config,
+    preview: impl FnOnce(&cli::Devices, &cli::OverclockParams) -> Result<(), AppError>,
+) -> Result<(), AppError> {
     if config.operation.requires_root() {
         gpu::validation::check_system_for_modification().map_err(|e| AppError::new("nvoc", e))?;
+    }
+
+    // The experimental path owns its verified image. Legacy operations resolve separate handles.
+    if config.operation.requests_experimental() {
+        if let Operation::Overclock(params) = &config.operation {
+            if params.dry_run {
+                return preview(&config.devices, params);
+            }
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        return match &config.operation {
+            Operation::Overclock(params) => gpu::experimental::apply(&config.devices, params),
+            Operation::Reset { dry_run, .. } => gpu::experimental::reset(&config.devices, *dry_run),
+            _ => unreachable!("experimental request"),
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        return Err(AppError::msg(
+            "xbar",
+            "XBAR/SYS tuning requires Linux x86_64".into(),
+        ));
     }
 
     let _cleanup = gpu::init_with_cleanup()?;
@@ -180,19 +230,21 @@ fn run() -> Result<(), AppError> {
     }
 
     let all_ok = match config.operation {
-        Operation::Info { json } => run_info(&devices, json),
-        Operation::Reset { dry_run } => {
+        Operation::Info { json, advanced } => run_info(&devices, json, advanced),
+        Operation::Reset { dry_run, .. } => {
             // reset prints "gpu N: name" header per device for clarity in multi-GPU runs
             for_each_device(&devices, |idx, dev| {
                 let name = nvml::device_get_name(dev).unwrap_or_else(|_| "unknown".into());
                 println!("gpu {idx}: {name}");
-                gpu::reset::reset_gpu_settings(dev, dry_run)
+                ordinary_tuning(dev, dry_run, || {
+                    gpu::reset::reset_gpu_settings(dev, dry_run)
+                })
             })
         }
         Operation::Overclock(ref params) => for_each_device(&devices, |idx, dev| {
             let name = nvml::device_get_name(dev).unwrap_or_else(|_| "unknown".into());
             println!("gpu {idx}: {name}");
-            gpu::overclock::apply(dev, params)
+            ordinary_tuning(dev, params.dry_run, || gpu::overclock::apply(dev, params))
         }),
         Operation::List(_) => unreachable!("handled above"),
     };

@@ -8,6 +8,7 @@ use std::ffi::CStr;
 use std::ptr;
 
 pub mod error;
+pub mod identity;
 pub mod loader;
 pub mod types;
 

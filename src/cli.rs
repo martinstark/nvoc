@@ -49,6 +49,10 @@ pub enum ListFormat {
 pub struct OverclockParams {
     pub clocks: Option<(u32, u32)>,
     pub graphics_offset: Option<i32>,
+    pub xbar_offset: Option<i32>,
+    pub sys_offset: Option<i32>,
+    pub xbar_msvdd: Option<i32>,
+    pub sys_msvdd: Option<i32>,
     pub memory_offset: Option<i32>,
     pub power_limit: Option<u32>,
     pub dry_run: bool,
@@ -56,16 +60,29 @@ pub struct OverclockParams {
 
 #[derive(Debug)]
 pub enum Operation {
-    Info { json: bool },
-    Reset { dry_run: bool },
+    Info { json: bool, advanced: bool },
+    Reset { experimental: bool, dry_run: bool },
     Overclock(OverclockParams),
     List(ListFormat),
 }
 
 impl Operation {
+    pub fn requests_experimental(&self) -> bool {
+        match self {
+            Self::Reset { experimental, .. } => *experimental,
+            Self::Overclock(p) => {
+                p.xbar_offset.is_some()
+                    || p.sys_offset.is_some()
+                    || p.xbar_msvdd.is_some()
+                    || p.sys_msvdd.is_some()
+            }
+            _ => false,
+        }
+    }
+
     pub fn requires_root(&self) -> bool {
         match self {
-            Operation::Reset { dry_run } => !dry_run,
+            Operation::Reset { dry_run, .. } => !dry_run,
             Operation::Overclock(params) => !params.dry_run,
             _ => false,
         }
@@ -217,16 +234,44 @@ fn json_arg() -> Arg {
         .action(ArgAction::SetTrue)
 }
 
+fn domain_arg(name: &'static str, unit: &'static str, help: &'static str) -> Arg {
+    Arg::new(name)
+        .long(name)
+        .value_name(unit)
+        .help(help)
+        .help_heading("Experimental (--experimental required)")
+        .requires("experimental")
+        .allow_negative_numbers(true)
+        .value_parser(clap::value_parser!(i32))
+}
+
+fn experimental_arg() -> Arg {
+    Arg::new("experimental")
+        .long("experimental")
+        .help("Opt in to experimental XBAR/SYS tuning")
+        .action(ArgAction::SetTrue)
+}
+
 impl Config {
     pub fn from_args() -> Result<Self, clap::Error> {
+        Self::try_from_iter(std::env::args_os())
+    }
+
+    pub(crate) fn try_from_iter<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
         let matches = Command::new(app::NAME)
             .version(app::VERSION)
             .author(app::AUTHOR)
             .about(app::DESCRIPTION)
             .subcommand_required(false)
+            .args_conflicts_with_subcommands(true)
             .subcommand(
                 Command::new("reset")
                     .about("Reset GPU to defaults")
+                    .arg(experimental_arg())
                     .arg(devices_arg())
                     .arg(dry_run_arg()),
             )
@@ -234,7 +279,13 @@ impl Config {
                 Command::new("info")
                     .about("Show GPU information")
                     .arg(devices_arg())
-                    .arg(json_arg()),
+                    .arg(json_arg())
+                    .arg(
+                        Arg::new("advanced")
+                            .long("advanced")
+                            .help("Show experimental read-only clock-domain information")
+                            .action(ArgAction::SetTrue),
+                    ),
             )
             .subcommand(
                 Command::new("list")
@@ -248,6 +299,25 @@ impl Config {
                     )
                     .arg(json_arg()),
             )
+            .arg(domain_arg("xbar-offset", "MHz", "Absolute XBAR clock offset").short('x'))
+            .arg(domain_arg("sys-offset", "MHz", "Absolute SYS clock offset"))
+            .arg(domain_arg(
+                "xbar-msvdd-offset",
+                "mV",
+                "XBAR MSVDD request (±50 mV)",
+            ))
+            .arg(domain_arg(
+                "sys-msvdd-offset",
+                "mV",
+                "SYS MSVDD request (±50 mV)",
+            ))
+            .arg(experimental_arg().requires("domain-offsets"))
+            .group(clap::ArgGroup::new("domain-offsets").multiple(true).args([
+                "xbar-offset",
+                "sys-offset",
+                "xbar-msvdd-offset",
+                "sys-msvdd-offset",
+            ]))
             .arg(
                 Arg::new("clocks")
                     .short('c')
@@ -284,7 +354,7 @@ impl Config {
             )
             .arg(devices_arg())
             .arg(dry_run_arg())
-            .get_matches();
+            .try_get_matches_from(args)?;
 
         match matches.subcommand() {
             Some(("reset", sub_matches)) => Ok(Config {
@@ -293,6 +363,7 @@ impl Config {
                     .cloned()
                     .unwrap_or_default(),
                 operation: Operation::Reset {
+                    experimental: sub_matches.get_flag("experimental"),
                     dry_run: sub_matches.get_flag("dry-run"),
                 },
             }),
@@ -303,6 +374,7 @@ impl Config {
                     .unwrap_or_default(),
                 operation: Operation::Info {
                     json: sub_matches.get_flag("json"),
+                    advanced: sub_matches.get_flag("advanced"),
                 },
             }),
             Some(("list", sub_matches)) => {
@@ -322,11 +394,13 @@ impl Config {
                 let clocks = matches.get_one::<(u32, u32)>("clocks").copied();
                 let graphics_offset = matches.get_one::<i32>("offset").copied();
                 let memory_offset = matches.get_one::<i32>("memory-offset").copied();
+                let xbar_offset = matches.get_one::<i32>("xbar-offset").copied();
                 let power_limit = matches.get_one::<u32>("power").copied();
 
                 if clocks.is_none()
                     && graphics_offset.is_none()
                     && memory_offset.is_none()
+                    && !matches.contains_id("domain-offsets")
                     && power_limit.is_none()
                 {
                     return Err(Command::new(app::NAME)
@@ -341,6 +415,10 @@ impl Config {
                     operation: Operation::Overclock(OverclockParams {
                         clocks,
                         graphics_offset,
+                        xbar_offset,
+                        sys_offset: matches.get_one::<i32>("sys-offset").copied(),
+                        xbar_msvdd: matches.get_one::<i32>("xbar-msvdd-offset").copied(),
+                        sys_msvdd: matches.get_one::<i32>("sys-msvdd-offset").copied(),
                         memory_offset,
                         power_limit,
                         dry_run: matches.get_flag("dry-run"),
@@ -354,6 +432,131 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn experimental_domain_group_accepts_combinations_and_requires_opt_in() {
+        let flags = [
+            "--xbar-offset",
+            "--sys-offset",
+            "--xbar-msvdd-offset",
+            "--sys-msvdd-offset",
+        ];
+        for mask in 1..16 {
+            let mut args = vec!["nvoc", "--dry-run", "-m", "10"];
+            let mut expected = [None; 4];
+            for (i, flag) in flags.iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    args.extend([*flag, "-3"]);
+                    expected[i] = Some(-3);
+                }
+            }
+            assert!(Config::try_from_iter(&args).is_err());
+            args.push("--experimental");
+            let op = Config::try_from_iter(args).unwrap().operation;
+            assert!(op.requests_experimental() && !op.requires_root());
+            let Operation::Overclock(p) = op else {
+                panic!()
+            };
+            assert_eq!(
+                [p.xbar_offset, p.sys_offset, p.xbar_msvdd, p.sys_msvdd],
+                expected
+            );
+        }
+        let sys = Config::try_from_iter(["nvoc", "--experimental", "--sys-offset", "0"]).unwrap();
+        assert!(sys.operation.requires_root() && sys.operation.requests_experimental());
+        assert!(Config::try_from_iter(["nvoc", "--experimental", "-o", "20"]).is_err());
+    }
+
+    #[test]
+    fn experimental_xbar_requests() {
+        for (args, offset, root) in [
+            ("--experimental --xbar-offset 100 --dry-run", 100, false),
+            ("--experimental --xbar-offset 100", 100, true),
+            ("--experimental -x 100", 100, true),
+            (
+                "-o 50 -m -20 -p 90 --experimental -x -100 --dry-run",
+                -100,
+                false,
+            ),
+            (
+                "--experimental --xbar-offset -100 -o 50 -m -20 -p 90 -d 0,1",
+                -100,
+                true,
+            ),
+            ("--experimental --xbar-offset 0", 0, true),
+        ] {
+            let config =
+                Config::try_from_iter(["nvoc"].into_iter().chain(args.split_whitespace())).unwrap();
+            assert!(config.operation.requests_experimental());
+            assert_eq!(config.operation.requires_root(), root);
+            let Operation::Overclock(params) = config.operation else {
+                panic!()
+            };
+            assert_eq!(params.xbar_offset, Some(offset));
+            if offset < 0 {
+                assert_eq!(params.graphics_offset, Some(50));
+                assert_eq!(params.memory_offset, Some(-20));
+                assert_eq!(params.power_limit, Some(90));
+            }
+        }
+        let reset = Config::try_from_iter(["nvoc", "reset", "--experimental"])
+            .unwrap()
+            .operation;
+        assert!(reset.requests_experimental() && reset.requires_root());
+        for args in [vec!["nvoc", "reset"], vec!["nvoc", "-o", "10"]] {
+            assert!(!Config::try_from_iter(args)
+                .unwrap()
+                .operation
+                .requests_experimental());
+        }
+        for args in [
+            vec!["nvoc", "--experimental"],
+            vec!["nvoc", "-x", "100"],
+            vec!["nvoc", "-o", "10", "--xbar-offset", "0"],
+            vec!["nvoc", "--experimental", "--xbar-offset", "2147483648"],
+            vec!["nvoc", "--experimental", "--xbar-offset", "-2147483649"],
+        ] {
+            assert!(Config::try_from_iter(args).is_err());
+        }
+    }
+
+    #[test]
+    fn ordinary_info_does_not_request_advanced_queries() {
+        let config = Config::try_from_iter(["nvoc", "info"]).unwrap();
+        assert!(matches!(
+            config.operation,
+            Operation::Info {
+                json: false,
+                advanced: false
+            }
+        ));
+    }
+
+    #[test]
+    fn advanced_info_supports_json_and_device_selectors_without_requiring_root() {
+        let config =
+            Config::try_from_iter(["nvoc", "info", "--advanced", "--json", "-d", "all"]).unwrap();
+        assert!(matches!(
+            config.operation,
+            Operation::Info {
+                json: true,
+                advanced: true
+            }
+        ));
+        assert!(matches!(config.devices, Devices::All));
+        assert!(!config.operation.requires_root());
+    }
+
+    #[test]
+    fn advanced_option_is_only_accepted_by_info() {
+        for args in [
+            vec!["nvoc", "list", "--advanced"],
+            vec!["nvoc", "reset", "--advanced"],
+            vec!["nvoc", "--advanced", "-o", "100"],
+        ] {
+            assert!(Config::try_from_iter(args).is_err());
+        }
+    }
 
     fn list(refs: &[DeviceRef]) -> Devices {
         Devices::List(refs.to_vec())
@@ -784,10 +987,18 @@ mod tests {
 
     #[test]
     fn dry_run_operations_do_not_require_root() {
-        assert!(!Operation::Reset { dry_run: true }.requires_root());
+        assert!(!Operation::Reset {
+            experimental: false,
+            dry_run: true
+        }
+        .requires_root());
         assert!(!Operation::Overclock(OverclockParams {
             clocks: Some((200, 2800)),
             graphics_offset: None,
+            xbar_offset: None,
+            sys_offset: None,
+            xbar_msvdd: None,
+            sys_msvdd: None,
             memory_offset: None,
             power_limit: None,
             dry_run: true,
@@ -797,10 +1008,18 @@ mod tests {
 
     #[test]
     fn mutating_operations_require_root() {
-        assert!(Operation::Reset { dry_run: false }.requires_root());
+        assert!(Operation::Reset {
+            experimental: false,
+            dry_run: false
+        }
+        .requires_root());
         assert!(Operation::Overclock(OverclockParams {
             clocks: None,
             graphics_offset: Some(100),
+            xbar_offset: None,
+            sys_offset: None,
+            xbar_msvdd: None,
+            sys_msvdd: None,
             memory_offset: None,
             power_limit: None,
             dry_run: false,
@@ -810,7 +1029,11 @@ mod tests {
 
     #[test]
     fn read_only_operations_do_not_require_root() {
-        assert!(!Operation::Info { json: false }.requires_root());
+        assert!(!Operation::Info {
+            json: false,
+            advanced: false
+        }
+        .requires_root());
         assert!(!Operation::List(ListFormat::Human).requires_root());
     }
 }

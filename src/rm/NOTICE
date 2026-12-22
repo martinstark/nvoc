@@ -1,0 +1,57 @@
+NVIDIA RM ABI definitions
+
+The carrier definitions and escape numbers in abi.rs are adapted from
+NVIDIA/open-gpu-kernel-modules, revision
+ca2d03e6fafd4d4b56b383497d931c25b283bfcf (615.78.08):
+
+src/common/sdk/nvidia/inc/nvos.h
+src/nvidia/arch/nvalloc/unix/include/nv_escape.h
+kernel-open/common/inc/nv-ioctl.h
+kernel-open/common/inc/nv-ioctl-numbers.h
+src/common/sdk/nvidia/inc/ctrl/ctrl0000/ctrl0000gpu.h
+src/common/sdk/nvidia/inc/class/cl0080.h
+src/common/sdk/nvidia/inc/class/cl2080.h
+src/common/sdk/nvidia/inc/nvlimits.h
+src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gpu.h
+src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080base.h
+src/common/sdk/nvidia/inc/nvtypes.h
+
+The read-only reset-status command and one-byte boolean in held.rs also use
+the latter two headers at that revision.
+
+Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 1999-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2020-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2005-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2001-2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2002-2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+Clock-domain layout research in clock_domains.rs, the candidate SET adapter in
+held/setter.rs, and their synthetic fixtures
+is based on LACT PR #1158, Panchovix/LACT revision
+5deeab437eba50b88d06177a2839e0a1d37ee48f:
+
+lact-daemon/src/server/gpu_controller/nvidia/driver.rs
+lact-daemon/src/server/gpu_controller/nvidia/nvapi.rs
+
+Copyright (c) 2023 Ilya Zlobintsev
+
+SPDX-License-Identifier: MIT
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.

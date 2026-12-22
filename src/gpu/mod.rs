@@ -9,11 +9,28 @@ use crate::nvml::{
     Result,
 };
 
+pub mod advanced;
+
 pub mod domain;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod experimental;
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub mod experimental {
+    pub fn preview(
+        _: &crate::cli::Devices,
+        _: &crate::cli::OverclockParams,
+    ) -> Result<(), crate::AppError> {
+        Err(crate::AppError::msg(
+            "xbar",
+            "XBAR/SYS preview requires Linux x86_64".into(),
+        ))
+    }
+}
 pub mod info;
 pub mod overclock;
 pub mod power;
 pub mod reset;
+
 pub mod validation;
 
 /// Cleanup guard to ensure NVML is properly shut down
@@ -118,16 +135,47 @@ fn is_valid_nvml_uuid(uuid: &str) -> bool {
 pub fn resolve_devices(
     spec: &Devices,
 ) -> std::result::Result<Vec<(u32, NvmlDevice)>, crate::AppError> {
-    let count = device_get_count().map_err(|e| crate::AppError::new("device", e))?;
+    let error = |e| crate::AppError::new("device", e);
+    resolve_with(
+        spec,
+        device_get_count().map_err(error)?,
+        |index| device_get_handle_by_index(index).map_err(error),
+        |uuid| {
+            let device = device_get_handle_by_uuid(uuid).map_err(error)?;
+            Ok((device_get_index(device).map_err(error)?, device))
+        },
+        |device| device_get_name(device).map_err(error),
+    )
+}
 
-    let mut pairs: Vec<(u32, NvmlDevice)> = Vec::new();
-
+pub(crate) fn resolve_with<D: Copy>(
+    spec: &Devices,
+    count: u32,
+    by_index: impl Fn(u32) -> std::result::Result<D, crate::AppError>,
+    by_uuid: impl Fn(&str) -> std::result::Result<(u32, D), crate::AppError>,
+    name: impl Fn(D) -> std::result::Result<String, crate::AppError>,
+) -> std::result::Result<Vec<(u32, D)>, crate::AppError> {
+    let mut pairs = Vec::new();
+    let matching = |label: String, matches: &dyn Fn(&str) -> bool| {
+        let mut found = Vec::new();
+        for index in 0..count {
+            let device = by_index(index)?;
+            if matches(&name(device)?) {
+                found.push((index, device));
+            }
+        }
+        if found.is_empty() {
+            return Err(crate::AppError::msg(
+                "device",
+                format!("no devices matched {label}"),
+            ));
+        }
+        Ok(found)
+    };
     match spec {
         Devices::All => {
             for i in 0..count {
-                let h =
-                    device_get_handle_by_index(i).map_err(|e| crate::AppError::new("device", e))?;
-                pairs.push((i, h));
+                pairs.push((i, by_index(i)?));
             }
         }
         Devices::List(refs) => {
@@ -140,39 +188,19 @@ pub fn resolve_devices(
                                 format!("device index {i} out of range (have {count})"),
                             ));
                         }
-                        let h = device_get_handle_by_index(*i)
-                            .map_err(|e| crate::AppError::new("device", e))?;
-                        pairs.push((*i, h));
+                        pairs.push((*i, by_index(*i)?));
                     }
-                    DeviceRef::Uuid(uuid) => {
-                        let h = device_get_handle_by_uuid(uuid)
-                            .map_err(|e| crate::AppError::new("device", e))?;
-                        let i =
-                            device_get_index(h).map_err(|e| crate::AppError::new("device", e))?;
-                        pairs.push((i, h));
-                    }
+                    DeviceRef::Uuid(uuid) => pairs.push(by_uuid(uuid)?),
                     DeviceRef::Name(pattern) => {
-                        let matches = resolve_name(pattern, count)
-                            .map_err(|e| crate::AppError::new("device", e))?;
-                        if matches.is_empty() {
-                            return Err(crate::AppError::msg(
-                                "device",
-                                format!("no devices matched name '{pattern}'"),
-                            ));
-                        }
-                        pairs.extend(matches);
+                        let needle = pattern.to_ascii_lowercase();
+                        pairs.extend(matching(format!("name '{pattern}'"), &|name| {
+                            name.to_ascii_lowercase().contains(&needle)
+                        })?);
                     }
-                    DeviceRef::Regex(re) => {
-                        let matches = resolve_regex(re, count)
-                            .map_err(|e| crate::AppError::new("device", e))?;
-                        if matches.is_empty() {
-                            return Err(crate::AppError::msg(
-                                "device",
-                                format!("no devices matched regex '{}'", re.as_str()),
-                            ));
-                        }
-                        pairs.extend(matches);
-                    }
+                    DeviceRef::Regex(re) => pairs
+                        .extend(matching(format!("regex '{}'", re.as_str()), &|name| {
+                            re.is_match(name)
+                        })?),
                 }
             }
         }
@@ -188,35 +216,6 @@ pub fn resolve_devices(
         }
     }
     Ok(deduped)
-}
-
-/// Find all devices whose name contains `pattern` (case-insensitive substring).
-/// Returns matches in NVML index order.
-fn resolve_name(pattern: &str, count: u32) -> Result<Vec<(u32, NvmlDevice)>> {
-    let needle = pattern.to_ascii_lowercase();
-    let mut out = Vec::new();
-    for i in 0..count {
-        let h = device_get_handle_by_index(i)?;
-        let name = device_get_name(h)?;
-        if name.to_ascii_lowercase().contains(&needle) {
-            out.push((i, h));
-        }
-    }
-    Ok(out)
-}
-
-/// Find all devices whose name matches `re` (case-sensitive regex search).
-/// Returns matches in NVML index order.
-fn resolve_regex(re: &regex::Regex, count: u32) -> Result<Vec<(u32, NvmlDevice)>> {
-    let mut out = Vec::new();
-    for i in 0..count {
-        let h = device_get_handle_by_index(i)?;
-        let name = device_get_name(h)?;
-        if re.is_match(&name) {
-            out.push((i, h));
-        }
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

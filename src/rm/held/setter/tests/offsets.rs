@@ -1,0 +1,571 @@
+use super::execution::Temp;
+use super::*;
+use crate::rm::notifications::EventSource;
+
+type PollHook = Box<dyn FnMut(usize)>;
+
+#[derive(Default)]
+struct Signals {
+    pending: Rc<Cell<i16>>,
+    polls: Cell<usize>,
+    errno: Cell<Option<i32>>,
+    on_poll: RefCell<Option<PollHook>>,
+    bind_error: Cell<bool>,
+    unbind_error: Cell<bool>,
+}
+
+struct Source(Rc<Signals>);
+impl EventSource for Source {
+    fn key(&self) -> u32 {
+        77
+    }
+    fn bind(&mut self, _: u32) -> Result<(), RmError> {
+        if self.0.bind_error.get() {
+            return Err(event_error("event bind"));
+        }
+        Ok(())
+    }
+    fn unbind(&mut self, _: u32) -> Result<(), RmError> {
+        if self.0.unbind_error.get() {
+            return Err(event_error("event unbind"));
+        }
+        Ok(())
+    }
+    fn poll(&mut self, _: Duration) -> io::Result<i16> {
+        self.0.polls.set(self.0.polls.get() + 1);
+        if let Some(errno) = self.0.errno.take() {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        let mask = self.0.pending.replace(0);
+        if let Some(hook) = &mut *self.0.on_poll.borrow_mut() {
+            hook(self.0.polls.get());
+        }
+        Ok(mask)
+    }
+}
+
+fn event_error(query: &'static str) -> RmError {
+    RmError::Environment {
+        query,
+        source: io::Error::from_raw_os_error(libc::EIO),
+    }
+}
+
+fn live_fixture(change: impl FnOnce(&mut State)) -> (Held<Fake, Env>, Fake, Rc<Signals>) {
+    let (held, fake) = fixture(change);
+    (held, fake, Rc::new(Signals::default()))
+}
+
+fn xbar(mhz: i32) -> crate::rm::Request {
+    crate::rm::Request::Set {
+        xbar_mhz: Some(mhz),
+        sys_mhz: None,
+        xbar_mv: None,
+        sys_mv: None,
+    }
+}
+
+fn candidate() -> live::Contract {
+    live::Contract::fixture(0x2080_d01c, 0x83c, true)
+}
+
+#[test]
+fn live_get_cannot_qualify_an_unknown_set_contract() {
+    for contract in [
+        live::Contract::fixture(GET_CONTROL, 0x83c, true),
+        live::Contract::fixture(SET_CONTROL, 4, true),
+        live::Contract::fixture(SET_CONTROL, 0x83c, false),
+    ] {
+        let (mut held, fake, signals) = live_fixture(|_| {});
+        let snapshot = clock_domains::inspect_live(&held.device).unwrap();
+        crate::rm::Installed::with_fixture(|owner| {
+            assert!(live::assess(snapshot.profile, "999.42", owner.by_index(0).unwrap()).is_err())
+        });
+        let result = live::LivePermit::admit(&mut held, contract, xbar(1), || {
+            Ok(Box::new(Source(signals)))
+        });
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("unsupported clock SET contract"));
+        held.close().unwrap();
+        assert!(fake.0.borrow().sets.is_empty());
+    }
+}
+
+#[test]
+fn live_permit_requires_same_mapping_observer_and_fresh_full_group() {
+    for case in 0..6 {
+        let (mut held, fake, signals) = live_fixture(|_| {});
+        if case == 0 {
+            signals.bind_error.set(true);
+        }
+        let permit = live::LivePermit::admit(&mut held, candidate(), xbar(1), || {
+            Ok(Box::new(Source(signals.clone())))
+        });
+        if case == 0 {
+            assert!(permit.is_err());
+        } else {
+            let permit = permit.unwrap();
+            match case {
+                1 => fake.0.borrow_mut().instances.gpu_id += 1,
+                2 => signals.pending.set(libc::POLLIN),
+                3 => fake.0.borrow_mut().control[0x38] ^= 1,
+                4 => held.invalidate_observer(),
+                5 => {
+                    let (mut other, other_fake, other_signals) = live_fixture(|_| {});
+                    let _other_permit =
+                        live::LivePermit::admit(&mut other, candidate(), xbar(1), || {
+                            Ok(Box::new(Source(other_signals)))
+                        })
+                        .unwrap();
+                    assert!(permit.submit(&mut other).is_err());
+                    other.close().unwrap();
+                    assert!(other_fake.0.borrow().sets.is_empty());
+                    held.close().unwrap();
+                    assert!(fake.0.borrow().sets.is_empty());
+                    continue;
+                }
+                _ => unreachable!(),
+            }
+            assert!(permit.submit(&mut held).is_err());
+        }
+        let _ = held.close();
+        assert!(fake.0.borrow().sets.is_empty(), "case {case}");
+    }
+}
+
+#[test]
+fn live_permit_does_not_pin_driver_or_vbios() {
+    for driver in ["615.78.08", "999.42"] {
+        let (mut held, fake, signals) = live_fixture(|state| {
+            state.driver = driver.into();
+            state.identity.uuid = format!("GPU-{driver}");
+            state.identity.vbios = format!("VBIOS-{driver}");
+        });
+        let before = fake.0.borrow().control.clone();
+        let permit = live::LivePermit::admit(&mut held, candidate(), xbar(1), || {
+            Ok(Box::new(Source(signals)))
+        })
+        .unwrap();
+        permit.submit(&mut held).unwrap();
+        held.close().unwrap();
+        let state = fake.0.borrow();
+        assert_eq!(state.sets.len(), 1);
+        assert_eq!(state.sets[0], {
+            let mut expected = before;
+            put(&mut expected, 0x88, 1000);
+            expected
+        });
+    }
+}
+
+#[test]
+fn absolute_offset_reopens_and_zeroes_instead_of_replaying_a_baseline() {
+    let temp = Temp::new();
+    let mut previous = None;
+    for mhz in [100, 100, -10, 0, 0] {
+        let store = temp.open().unwrap();
+        let lock = store.lock(UUID).unwrap();
+        let (mut held, fake, signals) = live_fixture(|state| {
+            state.control = previous.take().unwrap_or_else(|| {
+                let mut expected = state.control.clone();
+                put(&mut expected, 0x88, 25000);
+                expected
+            });
+            // Another setting changed while no nvoc process owned the GPU.
+            state.control[0x38] ^= 1;
+            state.actions.push_back(Action::MutateReply);
+        });
+        let before = fake.0.borrow().control.clone();
+        let expected = {
+            let mut expected = before.clone();
+            put(&mut expected, 0x88, (mhz * 1000) as u32);
+            expected
+        };
+        let permit = live::LivePermit::admit(&mut held, candidate(), xbar(mhz), || {
+            Ok(Box::new(Source(signals)))
+        })
+        .unwrap();
+        assert_eq!(
+            permit.execute(&mut held, &lock, || Ok(())).unwrap(),
+            before != expected
+        );
+        held.close().unwrap();
+        let state = fake.0.borrow();
+        assert_eq!(state.sets.len(), usize::from(before != expected));
+        assert_eq!(state.control, expected);
+        previous = Some(state.control.clone());
+    }
+}
+
+#[test]
+fn direct_set_never_retries_or_claims_unverified_success() {
+    for case in 0..6 {
+        let temp = Temp::new();
+        let store = temp.open().unwrap();
+        let lock = store.lock(UUID).unwrap();
+        let (mut held, fake, signals) = live_fixture(|s| {
+            s.actions.push_back(match case {
+                0 => Action::Ignore,
+                1 => Action::ApplyThenStatus,
+                2 => Action::Os,
+                _ => Action::Apply,
+            });
+        });
+        let permit = live::LivePermit::admit(&mut held, candidate(), xbar(100), || {
+            Ok(Box::new(Source(signals.clone())))
+        })
+        .unwrap();
+        if case == 3 {
+            signals.pending.set(libc::POLLIN);
+        }
+        let calls = Cell::new(0);
+        let result = permit
+            .execute(&mut held, &lock, || {
+                calls.set(calls.get() + 1);
+                if (case == 4 && calls.get() == 1) || (case == 5 && calls.get() == 2) {
+                    return Err("unexpected NVML change".into());
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        let attempted = !matches!(case, 3 | 4);
+        assert!(
+            result.contains(if attempted {
+                "outcome uncertain"
+            } else {
+                "not submitted"
+            }),
+            "{result}"
+        );
+        assert_eq!(fake.0.borrow().sets.len(), usize::from(attempted));
+        let _ = held.close();
+    }
+}
+
+#[test]
+fn mixed_request_only_adopts_requested_legacy_fields() {
+    let (held, fake, _) = live_fixture(|_| {});
+    let before = clock_domains::inspect_live(&held.device).unwrap();
+    let mut image = before.raw_control().to_vec();
+    for (id, mhz) in [(0, 50i32), (4, 200)] {
+        let slot = before
+            .domains
+            .iter()
+            .find(|d| d.id == Some(id))
+            .unwrap()
+            .slot;
+        let base = 0x3c + usize::from(slot) * 0x40 + 12;
+        image[base..base + 4].copy_from_slice(&(mhz * 1000).to_le_bytes());
+    }
+    fake.0.borrow_mut().control = image;
+    let fresh = clock_domains::inspect_live(&held.device).unwrap();
+    let offsets = [Some(50), Some(200)];
+    clock_domains::check_legacy_changes(&before, &fresh, offsets).unwrap();
+    assert!(clock_domains::check_legacy_changes(&before, &fresh, [None, Some(200)]).is_err());
+    fake.0.borrow_mut().control[0x38] ^= 1;
+    let conflict = clock_domains::inspect_live(&held.device).unwrap();
+    assert!(clock_domains::check_legacy_changes(&before, &conflict, offsets).is_err());
+    held.close().unwrap();
+}
+
+// Literal R615 capture locations, independent of the planner and decoder.
+// XBAR slot 1, SYS slot 3. Rail 0 immediately precedes each rail 1 field.
+#[test]
+fn direct_all_offset_combinations_preserve_other_rails_and_submit_once() {
+    use crate::rm::Request;
+    let temp = Temp::new();
+    let store = temp.open().unwrap();
+    let lock = store.lock(UUID).unwrap();
+    for bits in 1..16 {
+        let request = Request::Set {
+            xbar_mhz: (bits & 1 != 0).then_some(123),
+            sys_mhz: (bits & 2 != 0).then_some(-76),
+            xbar_mv: (bits & 4 != 0).then_some(-50),
+            sys_mv: (bits & 8 != 0).then_some(50),
+        };
+        let (mut held, fake, signals) = live_fixture(|s| {
+            for (at, value) in [
+                (0x88, 101),
+                (0x8c, 202),
+                (0x90, 303),
+                (0x108, 404),
+                (0x10c, 505),
+                (0x110, 606),
+            ] {
+                put(&mut s.control, at, value);
+            }
+        });
+        let mut expected = fake.0.borrow().control.clone();
+        for (bit, at, value) in [
+            (1, 0x88, 123000i32),
+            (2, 0x108, -76000),
+            (4, 0x90, -50000),
+            (8, 0x110, 50000),
+        ] {
+            if bits & bit != 0 {
+                put(&mut expected, at, value as u32);
+            }
+        }
+        let contract = candidate();
+        let permit = live::LivePermit::admit(&mut held, contract, request, || {
+            Ok(Box::new(Source(signals)))
+        })
+        .unwrap();
+        assert!(permit.execute(&mut held, &lock, || Ok(())).unwrap());
+        held.close().unwrap();
+        assert_eq!(fake.0.borrow().sets, [expected], "mask {bits}");
+    }
+}
+
+#[test]
+fn direct_unqualified_voltage_and_invalid_requests_never_submit() {
+    use crate::rm::Request;
+    for (sys, volts, reason) in [
+        (0, Some(0), "read-only"),
+        (12, Some(-5), "read-only"),
+        (0, Some(51), "nvoc policy"),
+        (0, Some(-51), "nvoc policy"),
+        (1001, None, "driver range"),
+        (i32::MIN, None, "overflows"),
+    ] {
+        let (mut held, fake, signals) = live_fixture(|s| s.pci_id = Some(0x2d19_10de));
+        let request = Request::Set {
+            xbar_mhz: Some(1),
+            sys_mhz: Some(sys),
+            xbar_mv: volts,
+            sys_mv: volts,
+        };
+        let result = live::LivePermit::admit(&mut held, candidate(), request, || {
+            Ok(Box::new(Source(signals)))
+        });
+        let error = result.err().unwrap().to_string();
+        assert!(error.contains(reason));
+        let read_only = reason == "read-only";
+        assert_eq!(error.contains("PCI 10de:2d19"), read_only);
+        assert_eq!(error.contains("is read-only for this device"), read_only);
+        assert!(!error.contains("https://"));
+        assert_eq!(
+            error.matches("nvoc github issues").count(),
+            usize::from(read_only)
+        );
+        held.close().unwrap();
+        assert!(fake.0.borrow().sets.is_empty());
+    }
+}
+
+#[test]
+fn reset_only_targets_qualified_domains_and_verifies_post_nvml_state() {
+    use crate::rm::{clock_domains::direct::VoltageSupport, Request};
+    let (held, fake, _) = live_fixture(|s| {
+        for at in [0x88, 0x108, 0x90, 0x110] {
+            put(&mut s.control, at, 75000);
+        }
+    });
+    let snapshot = clock_domains::inspect_live(&held.device).unwrap();
+    for (xbar, sys) in [(false, false), (true, false), (false, true), (true, true)] {
+        let plan = snapshot
+            .plan(Request::Reset, VoltageSupport::simulated(xbar, sys))
+            .unwrap()
+            .writable()
+            .unwrap();
+        let mut expected = snapshot.raw_control().to_vec();
+        put(&mut expected, 0x88, 0);
+        put(&mut expected, 0x108, 0);
+        if xbar {
+            put(&mut expected, 0x90, 0);
+        }
+        if sys {
+            put(&mut expected, 0x110, 0);
+        }
+        assert_eq!(plan.image.as_slice(), expected);
+    }
+    let reset = snapshot
+        .live_plan(Request::Reset)
+        .unwrap()
+        .writable()
+        .unwrap();
+    fake.0.borrow_mut().control.copy_from_slice(&reset.image);
+    reset
+        .verify_reset(&clock_domains::inspect_live(&held.device).unwrap())
+        .unwrap();
+    put(&mut fake.0.borrow_mut().control, 0x108, 1);
+    assert!(reset
+        .verify_reset(&clock_domains::inspect_live(&held.device).unwrap(),)
+        .is_err());
+    assert!(fake.0.borrow().sets.is_empty());
+    held.close().unwrap();
+}
+
+#[test]
+fn changed_voltage_topology_blocks_mixed_apply_and_preserves_requests_on_reset() {
+    use crate::rm::Request;
+    let (held, fake, _) = live_fixture(|s| {
+        // Swap the two equal-range domain identities in an otherwise valid group.
+        put(&mut s.info, 0x30 + 0x180 + 4, 4);
+        put(&mut s.info, 0x30 + 3 * 0x180 + 4, 2);
+        put(&mut s.control, 0x90, 5000);
+        put(&mut s.control, 0x110, (-5000i32) as u32);
+        put(&mut s.control, 0x88, 100000);
+    });
+    let snapshot = clock_domains::inspect_live(&held.device).unwrap();
+    let mixed = Request::Set {
+        xbar_mhz: Some(10),
+        sys_mhz: Some(0),
+        xbar_mv: Some(0),
+        sys_mv: Some(5),
+    };
+    assert!(snapshot.live_plan(mixed).unwrap().writable().is_err());
+    let mut expected = snapshot.raw_control().to_vec();
+    put(&mut expected, 0x88, 0);
+    let reset = snapshot
+        .live_plan(Request::Reset)
+        .unwrap()
+        .writable()
+        .unwrap();
+    assert_eq!(reset.image.as_slice(), expected);
+    assert!(fake.0.borrow().sets.is_empty());
+    held.close().unwrap();
+}
+
+#[test]
+fn desktop_5090_voltage_is_model_based_and_rechecked_before_set() {
+    use crate::rm::Request;
+    let request = Request::Set {
+        xbar_mhz: None,
+        sys_mhz: None,
+        xbar_mv: Some(5),
+        sys_mv: Some(-5),
+    };
+    let (mut held, fake, signals) = live_fixture(|s| s.identity.vbios = "different VBIOS".into());
+    let permit = live::LivePermit::admit(&mut held, candidate(), request, || {
+        Ok(Box::new(Source(signals)))
+    })
+    .unwrap();
+    fake.0.borrow_mut().pci_id = Some(0x2c18_10de);
+    assert!(permit.submit(&mut held).is_err());
+    assert!(fake.0.borrow().sets.is_empty());
+    held.close().unwrap();
+
+    let (held, fake, _) = live_fixture(|s| s.identity.vbios = "different VBIOS".into());
+    let snapshot = clock_domains::inspect_live(&held.device).unwrap();
+    let mut expected = snapshot.raw_control().to_vec();
+    put(&mut expected, 0x90, 5000);
+    put(&mut expected, 0x110, (-5000i32) as u32);
+    let plan = snapshot.live_plan(request).unwrap().writable().unwrap();
+    assert_eq!(plan.image.as_slice(), expected);
+    fake.0.borrow_mut().control = expected;
+    let mut applied = clock_domains::inspect_live(&held.device).unwrap();
+    for pci in [
+        None,
+        Some(0),
+        Some(u32::MAX),
+        Some(0x2b85_1234),
+        Some(0x10de_2b85),
+        Some(0x2b87_10de),
+        Some(0x2c18_10de),
+        Some(0x2d19_10de),
+        Some(0x2d18_10de),
+        Some(0x2c19_10de),
+    ] {
+        applied.pci_id = pci;
+        let preview = applied.live_plan(request).unwrap();
+        let reportable = matches!(pci, Some(id) if id & 0xffff == 0x10de);
+        assert_eq!(
+            preview
+                .blocker
+                .as_deref()
+                .unwrap()
+                .contains("nvoc github issues"),
+            reportable
+        );
+        assert!(preview.writable().is_err());
+        let reset = applied
+            .live_plan(Request::Reset)
+            .unwrap()
+            .writable()
+            .unwrap();
+        assert_eq!(reset.image, applied.raw_control());
+        assert!(applied.live_plan(xbar(10)).unwrap().writable().is_ok());
+    }
+    held.close().unwrap();
+}
+
+#[test]
+fn desktop_msvdd_apply_and_reset_preserve_the_other_rail() {
+    use crate::rm::Request;
+    let request = Request::Set {
+        xbar_mhz: None,
+        sys_mhz: None,
+        xbar_mv: Some(5),
+        sys_mv: Some(-5),
+    };
+    for (device, xbar_at, sys_at) in [
+        (0x2d05u32, 0x8c, 0x10c),
+        (0x2f06, 0x8c, 0x10c),
+        (0x2d04, 0x8c, 0x10c),
+        (0x2f04, 0x8c, 0x10c), // RTX 5070 GB205
+        (0x2c09, 0x90, 0x110), // RTX 5070 GB203
+        (0x2c05, 0x90, 0x110),
+        (0x2c02, 0x90, 0x110),
+        (0x2b85, 0x90, 0x110),
+    ] {
+        let (mut held, fake, signals) = live_fixture(|s| {
+            s.pci_id = Some((device << 16) | 0x10de);
+            for (at, value) in [(0x8c, 1000), (0x90, 2000), (0x10c, 3000), (0x110, 4000)] {
+                put(&mut s.control, at, value);
+            }
+        });
+        let mut expected = fake.0.borrow().control.clone();
+        let permit = live::LivePermit::admit(&mut held, candidate(), request, || {
+            Ok(Box::new(Source(signals)))
+        })
+        .unwrap();
+        permit.submit(&mut held).unwrap();
+        put(&mut expected, xbar_at, 5000);
+        put(&mut expected, sys_at, (-5000i32) as u32);
+        assert_eq!(fake.0.borrow().sets, [expected.clone()], "PCI {device:x}");
+        let snapshot = clock_domains::inspect_live(&held.device).unwrap();
+        let repeat = snapshot.live_plan(request).unwrap().writable().unwrap();
+        assert!(repeat.preview.iter().all(|line| line.contains("no change")));
+        let reset = snapshot
+            .live_plan(Request::Reset)
+            .unwrap()
+            .writable()
+            .unwrap();
+        put(&mut expected, xbar_at, 0);
+        put(&mut expected, sys_at, 0);
+        put(&mut expected, 0x88, 0);
+        put(&mut expected, 0x108, 0);
+        assert_eq!(reset.image.as_slice(), expected);
+        held.close().unwrap();
+    }
+}
+
+#[test]
+fn changes_after_preflight_block_submission() {
+    for case in 0..7 {
+        let (mut held, fake, signals) = live_fixture(|_| {});
+        let permit = live::LivePermit::admit(&mut held, candidate(), xbar(1), || {
+            Ok(Box::new(Source(signals)))
+        })
+        .unwrap();
+        {
+            let mut s = fake.0.borrow_mut();
+            match case {
+                0 => s.reset_flag = 1,
+                1 => s.reset_flag = 0xff,
+                2 => s.reset_status = NV_ERR_NOT_SUPPORTED,
+                3 => s.suspend = true,
+                4 => s.driver.push('1'),
+                5 => s.identity.vbios.push('1'),
+                _ => s.info[0x2f] ^= 1,
+            }
+        }
+        assert!(permit.submit(&mut held).is_err(), "case {case}");
+        assert!(fake.0.borrow().sets.is_empty());
+        held.close().unwrap();
+    }
+}
