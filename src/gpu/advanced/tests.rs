@@ -3,7 +3,7 @@ use super::*;
 fn fixture() -> AdvancedInfo {
     AdvancedInfo(Ok(Details {
         driver: "615.78.08".into(),
-        profile: "r615-v35-read-only-candidate".into(),
+        profile: "v35".into(),
         uuid: "GPU-test".into(),
         pci: "0000:01:00.0".into(),
         vbios: "fixture".into(),
@@ -38,14 +38,14 @@ fn fixture() -> AdvancedInfo {
 #[test]
 fn available_json_keeps_candidate_status_raw_units_and_unknown_entries() {
     let output = fixture().render_json();
-    let expected = r#"{"status":"available","qualification":"read_only_candidate","write_support":"disabled","driver":"615.78.08","profile":"r615-v35-read-only-candidate","identity":{"uuid":"GPU-test","pci":"0000:01:00.0","minor":9,"vbios":"fixture","rm_gpu_id":123,"rm_device_instance":5,"rm_subdevice_instance":2},"domain_mask":6,"domains":[{"slot":1,"object_type":16,"id":1,"name":"XBAR","status":"available","offset_min_mhz":-1000,"offset_max_mhz":1000,"frequency_offset_khz":-1,"msvdd_request_uv":20123,"measurement":{"status":"available","frequency_khz":0}},{"slot":2,"object_type":255,"id":null,"name":null,"status":"unsupported_type","offset_min_mhz":null,"offset_max_mhz":null,"frequency_offset_khz":null,"msvdd_request_uv":null,"measurement":{"status":"not_requested","frequency_khz":null}}]}"#;
+    let expected = r#"{"status":"available","qualification":"read_only_candidate","write_support":"disabled","driver":"615.78.08","profile":"v35","identity":{"uuid":"GPU-test","pci":"0000:01:00.0","minor":9,"vbios":"fixture","rm_gpu_id":123,"rm_device_instance":5,"rm_subdevice_instance":2},"domain_mask":6,"domains":[{"slot":1,"object_type":16,"id":1,"name":"XBAR","status":"available","offset_min_mhz":-1000,"offset_max_mhz":1000,"frequency_offset_khz":-1,"msvdd_request_uv":20123,"measurement":{"status":"available","frequency_khz":0}},{"slot":2,"object_type":255,"id":null,"name":null,"status":"unsupported_type","offset_min_mhz":null,"offset_max_mhz":null,"frequency_offset_khz":null,"msvdd_request_uv":null,"measurement":{"status":"not_requested","frequency_khz":null}}]}"#;
     assert_eq!(output, expected);
 }
 
 #[test]
 fn human_output_distinguishes_requests_measurements_and_unknown_types() {
     let output = fixture().render_human();
-    assert!(output.contains("advanced: read-only candidate (writes disabled)"));
+    assert!(output.contains("experimental: read-only clock query"));
     assert!(output.contains(
         "XBAR configured offset: -0.001MHz (range -1000..+1000MHz); MSVDD request: +20.123mV"
     ));
@@ -83,14 +83,14 @@ fn unsupported_domain_ids_keep_their_numeric_identity_without_a_guessed_name() {
 fn json_failure_details_are_escaped_and_never_claim_write_support() {
     let info = AdvancedInfo(Err(Failure {
         status: Status::Unsupported,
-        reason: "unsupported_driver",
+        reason: "unsupported_device",
         message: "driver \"new\"\nunknown".into(),
     }));
-    let expected = r#"{"status":"unsupported","qualification":"unqualified","write_support":"disabled","reason":"unsupported_driver","message":"driver \"new\"\nunknown"}"#;
+    let expected = r#"{"status":"unsupported","qualification":"unqualified","write_support":"disabled","reason":"unsupported_device","message":"driver \"new\"\nunknown"}"#;
     assert_eq!(info.render_json(), expected);
     assert!(info
         .render_human()
-        .contains("advanced: unavailable (unsupported)"));
+        .contains("experimental: unavailable (unsupported)"));
 }
 
 #[test]
@@ -144,13 +144,6 @@ fn failures_have_stable_categories_and_keep_combined_cleanup_details() {
             },
             Status::Unsupported,
             "rm_not_supported",
-        ),
-        (
-            RmError::UnsupportedDriver {
-                version: "unknown".into(),
-            },
-            Status::Unsupported,
-            "unsupported_driver",
         ),
         (
             RmError::UnsupportedDevice {
@@ -236,8 +229,8 @@ fn failures_have_stable_categories_and_keep_combined_cleanup_details() {
         }
     }
     let failure = Failure::from_rm(RmError::OperationAndCleanup {
-        operation: Box::new(RmError::UnsupportedDriver {
-            version: "unknown".into(),
+        operation: Box::new(RmError::UnsupportedDevice {
+            reason: "unknown".into(),
         }),
         cleanup: Box::new(RmError::Cleanup {
             errors: vec![RmError::FreeFailed {
@@ -247,7 +240,7 @@ fn failures_have_stable_categories_and_keep_combined_cleanup_details() {
         }),
     });
     assert_eq!(failure.status, Status::Unsupported);
-    assert_eq!(failure.reason, "unsupported_driver");
+    assert_eq!(failure.reason, "unsupported_device");
     assert!(failure.message.contains("additionally, RM cleanup failed"));
 }
 

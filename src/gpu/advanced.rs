@@ -76,7 +76,11 @@ impl AdvancedInfo {
 pub fn collect(device: NvmlDevice) -> AdvancedInfo {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        AdvancedInfo::from_result(crate::rm::discover(device))
+        AdvancedInfo(
+            crate::rm::discover(device)
+                .map(Details::from)
+                .map_err(Failure::from_rm),
+        )
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {
@@ -84,23 +88,16 @@ pub fn collect(device: NvmlDevice) -> AdvancedInfo {
         AdvancedInfo(Err(Failure {
             status: Status::Unsupported,
             reason: "unsupported_platform",
-            message: "advanced clock queries require Linux x86_64".into(),
+            message: "experimental clock queries require Linux x86_64".into(),
         }))
     }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-impl AdvancedInfo {
-    pub(super) fn from_result(result: Result<crate::rm::Snapshot, crate::rm::RmError>) -> Self {
-        Self(result.map(Details::from).map_err(Failure::from_rm))
-    }
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-impl From<crate::rm::Snapshot> for Details {
-    fn from(snapshot: crate::rm::Snapshot) -> Self {
+impl From<(String, crate::rm::Snapshot)> for Details {
+    fn from((driver, snapshot): (String, crate::rm::Snapshot)) -> Self {
         Self {
-            driver: snapshot.profile.driver_version().into(),
+            driver,
             profile: snapshot.profile.name().into(),
             pci: snapshot.identity.pci.to_string(),
             uuid: snapshot.identity.uuid,
@@ -154,7 +151,6 @@ impl Failure {
         const INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
         const NOT_SUPPORTED: u32 = 0x56;
         match error {
-            RmError::UnsupportedDriver { .. } => (Status::Unsupported, "unsupported_driver"),
             RmError::UnsupportedDevice { .. } => (Status::Unsupported, "unsupported_device"),
             RmError::ControlFailed {
                 status: INSUFFICIENT_PERMISSIONS,
@@ -239,7 +235,7 @@ impl AdvancedInfo {
             Ok(info) => info,
             Err(error) => {
                 return format!(
-                    "advanced: unavailable ({})\nadvanced reason: {}\nadvanced detail: {}\n",
+                    "experimental: unavailable ({})\nexperimental reason: {}\nexperimental detail: {}\n",
                     error.status.code(),
                     error.reason,
                     error.message
@@ -247,8 +243,8 @@ impl AdvancedInfo {
             }
         };
         let mut out = format!(concat!(
-            "advanced: read-only candidate (writes disabled)\nadvanced profile: {}\n",
-            "advanced driver: {}\nadvanced uuid: {}\nadvanced device: {} (minor {}, RM device {}, subdevice {})\nadvanced vbios: {}\n"),
+            "experimental: read-only clock query\nexperimental profile: {}\n",
+            "experimental driver: {}\nexperimental uuid: {}\nexperimental device: {} (minor {}, RM device {}, subdevice {})\nexperimental vbios: {}\n"),
             info.profile, info.driver, info.uuid, info.pci, info.minor, info.rm_device, info.rm_subdevice, info.vbios);
         for domain in &info.domains {
             let Some(id) = domain.id else {

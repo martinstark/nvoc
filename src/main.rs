@@ -82,7 +82,7 @@ fn run_list(format: ListFormat) -> Result<(), AppError> {
     Ok(())
 }
 
-fn run_info(devices: &[(u32, NvmlDevice)], as_json: bool, advanced: bool) -> bool {
+fn run_info(devices: &[(u32, NvmlDevice)], as_json: bool, experimental: bool) -> bool {
     let driver = gpu::driver_version().ok();
     let mut all_ok = true;
 
@@ -90,7 +90,7 @@ fn run_info(devices: &[(u32, NvmlDevice)], as_json: bool, advanced: bool) -> boo
         let mut entries: Vec<String> = Vec::with_capacity(devices.len());
         for &(idx, dev) in devices {
             match gpu::validation::validate_blackwell_architecture(dev) {
-                Ok(()) => match collect_info(dev, idx, advanced) {
+                Ok(()) => match collect_info(dev, idx, experimental) {
                     Ok((snap, extra)) => {
                         entries.push(render_json_with_advanced(&snap, extra.as_ref()));
                     }
@@ -121,7 +121,7 @@ fn run_info(devices: &[(u32, NvmlDevice)], as_json: bool, advanced: bool) -> boo
         }
         for &(idx, dev) in devices {
             match gpu::validation::validate_blackwell_architecture(dev) {
-                Ok(()) => match collect_info(dev, idx, advanced) {
+                Ok(()) => match collect_info(dev, idx, experimental) {
                     Ok((snap, extra)) => {
                         show_human(&snap);
                         if let Some(extra) = extra {
@@ -230,7 +230,7 @@ fn run_config(
     }
 
     let all_ok = match config.operation {
-        Operation::Info { json, advanced } => run_info(&devices, json, advanced),
+        Operation::Info { json, experimental } => run_info(&devices, json, experimental),
         Operation::Reset { dry_run, .. } => {
             // reset prints "gpu N: name" header per device for clarity in multi-GPU runs
             for_each_device(&devices, |idx, dev| {

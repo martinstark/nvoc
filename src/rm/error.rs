@@ -64,9 +64,6 @@ pub(crate) enum RmError {
         command: u32,
         reason: &'static str,
     },
-    UnsupportedDriver {
-        version: String,
-    },
     OperationAndCleanup {
         operation: Box<RmError>,
         cleanup: Box<RmError>,
@@ -114,9 +111,6 @@ impl fmt::Display for RmError {
             Self::AmbiguousGpu { pci } => write!(f, "multiple RM GPUs match PCI address {pci}"),
             Self::InvalidResponse { command, reason } => {
                 write!(f, "RM control {command:#x} returned invalid data: {reason}")
-            }
-            Self::UnsupportedDriver { version } => {
-                write!(f, "no read-only clock-domain profile for driver {version}")
             }
             Self::OperationAndCleanup { operation, cleanup } => {
                 write!(f, "{operation}; additionally, {cleanup}")

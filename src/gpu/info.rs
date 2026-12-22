@@ -35,10 +35,10 @@ pub struct GpuInfoSnapshot {
 pub fn collect_info(
     device: NvmlDevice,
     index: u32,
-    advanced: bool,
+    experimental: bool,
 ) -> Result<(GpuInfoSnapshot, Option<super::advanced::AdvancedInfo>)> {
     let mut snap = collect_gpu_info(device, index)?;
-    let extra = advanced.then(|| super::advanced::collect(device));
+    let extra = experimental.then(|| super::advanced::collect(device));
     let values = extra
         .as_ref()
         .and_then(super::advanced::AdvancedInfo::configured_offsets);

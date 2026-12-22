@@ -48,10 +48,7 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    pub(in crate::rm) fn verify_reset(
-        &self,
-        snapshot: &Snapshot<ControlLayout>,
-    ) -> Result<(), String> {
+    pub(in crate::rm) fn verify_reset(&self, snapshot: &Snapshot) -> Result<(), String> {
         let now = snapshot.live_plan(Request::Reset)?.writable()?;
         if now.image != snapshot.raw_control() || now.targets != self.targets {
             return Err("experimental offsets changed after ordinary reset".into());
@@ -68,7 +65,7 @@ impl Plan {
     }
 }
 
-impl Snapshot<ControlLayout> {
+impl Snapshot {
     pub(in crate::rm) fn live_plan(&self, request: Request) -> Result<Plan, String> {
         // Model evidence and the wire layout are independent requirements.
         // Never try another rail if the driver rejects this one.
