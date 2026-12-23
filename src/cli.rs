@@ -3,6 +3,7 @@
 use crate::constants::app;
 use clap::{Arg, ArgAction, Command};
 use regex::Regex;
+use std::ffi::OsString;
 
 #[derive(Debug, Clone)]
 pub enum DeviceRef {
@@ -252,6 +253,24 @@ fn experimental_arg() -> Arg {
         .action(ArgAction::SetTrue)
 }
 
+// clap only supports single-character short flags. Expand the two MSVDD
+// shortcuts before clap interprets the "m" as a clock offset value.
+fn expand_msvdd(arg: OsString) -> OsString {
+    let Some(text) = arg.to_str() else { return arg };
+    for (short, long) in [
+        ("-xm", "--xbar-msvdd-offset"),
+        ("-ym", "--sys-msvdd-offset"),
+    ] {
+        if let Some(value) = text.strip_prefix(short) {
+            if value.is_empty() {
+                return long.into();
+            }
+            return format!("{long}={}", value.strip_prefix('=').unwrap_or(value)).into();
+        }
+    }
+    arg
+}
+
 impl Config {
     pub fn from_args() -> Result<Self, clap::Error> {
         Self::try_from_iter(std::env::args_os())
@@ -260,8 +279,11 @@ impl Config {
     pub(crate) fn try_from_iter<I, T>(args: I) -> Result<Self, clap::Error>
     where
         I: IntoIterator<Item = T>,
-        T: Into<std::ffi::OsString> + Clone,
+        T: Into<OsString>,
     {
+        let mut args = args.into_iter().map(Into::into);
+        let program = args.next();
+        let args = program.into_iter().chain(args.map(expand_msvdd));
         let matches = Command::new(app::NAME)
             .version(app::VERSION)
             .author(app::AUTHOR)
@@ -298,16 +320,16 @@ impl Config {
                     .arg(json_arg()),
             )
             .arg(domain_arg("xbar-offset", "MHz", "Absolute XBAR clock offset").short('x'))
-            .arg(domain_arg("sys-offset", "MHz", "Absolute SYS clock offset"))
+            .arg(domain_arg("sys-offset", "MHz", "Absolute SYS clock offset").short('y'))
             .arg(domain_arg(
                 "xbar-msvdd-offset",
                 "mV",
-                "XBAR MSVDD request (±50 mV)",
+                "XBAR MSVDD request (±50 mV, shortcut -xm)",
             ))
             .arg(domain_arg(
                 "sys-msvdd-offset",
                 "mV",
-                "SYS MSVDD request (±50 mV)",
+                "SYS MSVDD request (±50 mV, shortcut -ym)",
             ))
             .arg(experimental_arg().requires("domain-offsets"))
             .group(clap::ArgGroup::new("domain-offsets").multiple(true).args([
@@ -463,6 +485,46 @@ mod tests {
         let sys = Config::try_from_iter(["nvoc", "--experimental", "--sys-offset", "0"]).unwrap();
         assert!(sys.operation.requires_root() && sys.operation.requests_experimental());
         assert!(Config::try_from_iter(["nvoc", "--experimental", "-o", "20"]).is_err());
+    }
+
+    #[test]
+    fn domain_shortcuts_keep_clock_voltage_and_memory_offsets_separate() {
+        for args in [
+            "-x 100 -y -10 -xm 5 -ym -4 -m 300",
+            "-x100 -y-10 -xm5 -ym-4 -m300",
+            "-x=100 -y=-10 -xm=5 -ym=-4 -m=300",
+        ] {
+            let config = Config::try_from_iter(
+                ["nvoc", "--experimental", "--dry-run"]
+                    .into_iter()
+                    .chain(args.split_whitespace()),
+            )
+            .unwrap();
+            let Operation::Overclock(p) = config.operation else {
+                panic!()
+            };
+            assert_eq!(
+                [
+                    p.xbar_offset,
+                    p.sys_offset,
+                    p.xbar_msvdd,
+                    p.sys_msvdd,
+                    p.memory_offset
+                ],
+                [Some(100), Some(-10), Some(5), Some(-4), Some(300)]
+            );
+        }
+        for (short, long) in [
+            ("-y", "--sys-offset"),
+            ("-xm", "--xbar-msvdd-offset"),
+            ("-ym", "--sys-msvdd-offset"),
+        ] {
+            assert!(Config::try_from_iter(["nvoc", short, "5"]).is_err());
+            assert!(
+                Config::try_from_iter(["nvoc", "--experimental", short, "5", long, "6"]).is_err()
+            );
+            assert!(Config::try_from_iter(["nvoc", "--experimental", short]).is_err());
+        }
     }
 
     #[test]
