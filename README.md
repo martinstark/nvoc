@@ -59,16 +59,23 @@ Info and dry runs take no lock. Other tuning tools can still interfere.
 ### Options
 
 ```py
--c, --clocks <MIN,MAX>       # GPU locked clocks (MHz)
--o, --offset <OFFSET>        # Graphics clock offset (MHz)
--m, --memory-offset <OFFSET> # Memory clock offset (MHz)
--p, --power <PERCENT>        # Power limit percentage of default
+-c, --clocks <MIN,MAX>       # gpu locked clocks (MHz)
+-o, --offset <OFFSET>        # graphics clock offset (MHz)
+-m, --memory-offset <OFFSET> # memory clock offset (MHz)
+-p, --power <PERCENT>        # power limit percentage of default
 # use device flag on multi gpu systems, defaults to device 0
--d, --device <SELECTOR>      # GPU device selector:
+-d, --device <SELECTOR>      # gpu device selector:
                              # index | uuid | name:pattern | regex:pattern | all
---json                       # Emit JSON output (info, list)
---uuid                       # Emit device UUIDs separated by line break (list)
---dry-run                    # Preview changes
+--json                       # emit json output (info, list)
+--uuid                       # emit device uuids separated by line break (list)
+--dry-run                    # preview changes
+
+--experimental               # unlocks experimental direct rm write options
+-x, --xbar-offset            # xbar offset (MHz)
+-y, --sys-offset             # sys offset (MHz)
+-xm, --xbar-msvdd-offset     # xbar msvdd offset (mV)
+-xy, --sys-msvdd-offset      # sys msvdd offset (mV)
+
 ```
 
 ### Examples
@@ -90,6 +97,10 @@ sudo nvoc -p 105
 
 # Locked clocks
 sudo nvoc -c 200,2800
+
+# Experimental
+sudo nvoc --experimental -x 100 -y 10 -xm 5 -ym -5 --dry-run
+sudo nvoc reset --experimental
 ```
 
 ```bash
@@ -141,53 +152,13 @@ power range: 400W-575W (600W hard limit)
 nvoc info --json
 ```
 
-Plain `nvoc info` shows configured XBAR and SYS offsets (MHz) and MSVDD
-requests (mV). No experimental flag or sudo is needed when device permissions
-allow. Unavailable values appear as `n/a` or JSON `null`. Use `--experimental`
-for measured clocks. Physical rail voltage is unavailable.
-
 ### Experimental XBAR and SYS offsets
 
-> **Warning:** XBAR and SYS use a private NVIDIA interface. A driver update can
-> change what a field means without changing its size or location. Checks
-> may still pass and nvoc could change the wrong setting. Readback happens
-> after the write and cannot prevent it.
+> **Warning:** XBAR and SYS use an undocumented NVIDIA interface. A driver
+> update can change what a field means without changing its size or location.
+> Checks may still pass and nvoc could change the wrong setting.
 
-Use `-x` / `--xbar-offset` and `--sys-offset` with `--experimental` on
-Linux x86_64. Offsets are absolute MHz. Omitted offsets stay unchanged.
-
-```bash
-nvoc --experimental -x 100 --sys-offset 10 --dry-run
-sudo nvoc --experimental -x 100        # Set XBAR only
-sudo nvoc --experimental --sys-offset 0 # Reset SYS only
-sudo nvoc reset --experimental         # Reset ordinary settings, XBAR and SYS
-sudo nvoc reset                        # Leave XBAR and SYS alone
-```
-
-Use `--xbar-msvdd-offset` and `--sys-msvdd-offset` for signed voltage
-requests in mV. Writes support desktop RTX 5060, 5060 Ti, 5070, 5070 Ti,
-5080 and 5090 with the [expected layout](docs/rm-xbar-direct.md#voltage-requests).
-Other configurations stay read-only for voltage. Unknown rails appear as
-`n/a` or JSON `null`.
-
-Only the RTX 5090 was tested with nvoc at ±5 mV. Both RTX 5070 rail
-mappings are inferred from board designs. The ±50 mV software limit
-carries no safety or stability guarantee.
-
-```bash
-nvoc --experimental --xbar-msvdd-offset 5 --dry-run
-sudo nvoc --experimental --sys-msvdd-offset 0  # Clear SYS request only
-```
-
-`reset --experimental` clears supported voltage requests too. Plain
-`reset` leaves experimental settings unchanged.
-
-Check ranges with `--dry-run` after driver updates. Known write blockers
-return a nonzero exit status. Mixed commands check
-experimental offsets first, then apply ordinary settings before the clock
-group. Ordinary settings can remain applied if the group write fails.
-Experimental reset attempts ordinary resets even if the group fails.
-See [compatibility and testing](docs/rm-xbar-direct.md).
+[direct rm docs](docs/rm-xbar-direct.md)
 
 ### Experimental information
 
