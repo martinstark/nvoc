@@ -48,9 +48,13 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    pub(in crate::rm) fn needs_write(&self, snapshot: &Snapshot) -> bool {
+        self.image != snapshot.raw_control()
+    }
+
     pub(in crate::rm) fn verify_reset(&self, snapshot: &Snapshot) -> Result<(), String> {
         let now = snapshot.live_plan(Request::Reset)?.writable()?;
-        if now.image != snapshot.raw_control() || now.targets != self.targets {
+        if now.needs_write(snapshot) || now.targets != self.targets {
             return Err("experimental offsets changed after ordinary reset".into());
         }
         Ok(())
