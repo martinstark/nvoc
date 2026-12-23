@@ -107,6 +107,41 @@ fn experimental_layout_rejects_unknown_or_ambiguous_groups_before_planning() {
 }
 
 #[test]
+fn unchanged_reset_skips_set_recognition_but_keeps_other_checks() {
+    use crate::rm::{held::LiveObservation, preview::describe};
+    let fake = Fake::new();
+    for slot in [5, 31] {
+        let base = 0x3c + slot * 0x40;
+        put_u32(&mut fake.0.borrow_mut().control, base + 12, 0);
+        put_u32(&mut fake.0.borrow_mut().control, base + 20, 0);
+    }
+    let obs = LiveObservation {
+        driver: "999.42".into(),
+        snapshot: capture(&fake).unwrap(),
+    };
+    let reset = || obs.snapshot.live_plan(direct::Request::Reset).unwrap();
+    let no_set = || panic!("unchanged reset checked SET");
+    let preview = describe(&obs, reset(), no_set, || Ok(())).unwrap();
+    assert!(preview.contains("experimental: no write needed"));
+    assert!(!preview.contains("SET implementation recognized"));
+    let error = describe(&obs, reset(), no_set, || Err("tuning unavailable".into())).unwrap_err();
+    assert!(error.contains("tuning unavailable"));
+    let unsupported = obs
+        .snapshot
+        .live_plan(direct::Request::Set {
+            xbar_mhz: None,
+            sys_mhz: None,
+            xbar_mv: Some(0),
+            sys_mv: None,
+        })
+        .unwrap();
+    assert!(!unsupported.needs_write(&obs.snapshot));
+    assert!(describe(&obs, unsupported, no_set, || Ok(()))
+        .unwrap_err()
+        .contains("read-only"));
+}
+
+#[test]
 fn preview_subprocess() {
     const CASE: &str = "NVOC_PREVIEW_FIXTURE_CASE";
     if let Ok(case) = std::env::var(CASE) {
@@ -155,12 +190,18 @@ fn preview_subprocess() {
                         obs.snapshot.pci_id = Some(0x2d19_10de);
                     }
                     let plan = obs.snapshot.live_plan(offset)?;
-                    describe(&obs, plan, || {
-                        if case == "6" && calls.get() == 1 {
-                            return Err("unrecognized SET implementation".into());
-                        }
-                        Ok(())
-                    })
+                    describe(
+                        &obs,
+                        plan,
+                        || {
+                            assert_ne!(case, "0", "unchanged request checked SET");
+                            if case == "6" && calls.get() == 1 {
+                                return Err("unrecognized SET implementation".into());
+                            }
+                            Ok(())
+                        },
+                        || Ok(()),
+                    )
                 })
             });
             assert_eq!(
@@ -173,7 +214,7 @@ fn preview_subprocess() {
         return;
     }
     for (offset, expected) in [
-        ("0", "no change"),
+        ("0", "experimental: no write needed"),
         ("6", "write unavailable: unrecognized SET implementation"),
         ("5", "read-only for this device (PCI 10de:2d19)"),
         ("-1000", "xbar offset: -1000MHz (dry run)"),

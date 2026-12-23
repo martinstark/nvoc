@@ -217,7 +217,7 @@ pub(crate) fn set_offset(
     let result = (|| {
         let start = held.checked_snapshot().map_err(|e| e.to_string())?;
         let plan = start.live_plan(request)?.writable()?;
-        let permit = if plan.image == start.raw_control() {
+        let permit = if !plan.needs_write(&start) {
             None
         } else {
             let contract = assess(start.profile, &held.initial.driver, selected)?;
