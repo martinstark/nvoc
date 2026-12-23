@@ -74,7 +74,7 @@ Info and dry runs take no lock. Other tuning tools can still interfere.
 -x, --xbar-offset            # xbar offset (MHz)
 -y, --sys-offset             # sys offset (MHz)
 -xm, --xbar-msvdd-offset     # xbar msvdd offset (mV)
--xy, --sys-msvdd-offset      # sys msvdd offset (mV)
+-ym, --sys-msvdd-offset      # sys msvdd offset (mV)
 
 ```
 
