@@ -66,7 +66,7 @@ Info and dry runs take no lock. Other tuning tools can still interfere.
 # use device flag on multi gpu systems, defaults to device 0
 -d, --device <SELECTOR>      # gpu device selector:
                              # index | uuid | name:pattern | regex:pattern | all
---json                       # emit json output (info, list)
+--json                       # emit json output (info, list, capabilities)
 --uuid                       # emit device uuids separated by line break (list)
 --dry-run                    # preview changes
 
@@ -187,6 +187,23 @@ nvoc list --uuid
 # JSON
 nvoc list --json
 ```
+
+### Capabilities
+
+```
+$ nvoc capabilities
+version: 0.4.0
+features: experimental.offsets
+```
+
+```bash
+# JSON
+nvoc capabilities --json
+```
+
+Lists what this build of nvoc supports, for programs that run it. Works
+without root, a driver or a GPU. A listed feature may still be unsupported by
+the GPU.
 
 ### Monitor
 

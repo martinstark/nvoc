@@ -65,6 +65,7 @@ pub enum Operation {
     Reset { experimental: bool, dry_run: bool },
     Overclock(OverclockParams),
     List(ListFormat),
+    Capabilities { json: bool },
 }
 
 impl Operation {
@@ -319,6 +320,11 @@ impl Config {
                     )
                     .arg(json_arg()),
             )
+            .subcommand(
+                Command::new("capabilities")
+                    .about("List features of this build")
+                    .arg(json_arg()),
+            )
             .arg(domain_arg("xbar-offset", "MHz", "Absolute XBAR clock offset").short('x'))
             .arg(domain_arg("sys-offset", "MHz", "Absolute SYS clock offset").short('y'))
             .arg(domain_arg(
@@ -410,6 +416,12 @@ impl Config {
                     operation: Operation::List(format),
                 })
             }
+            Some(("capabilities", sub_matches)) => Ok(Config {
+                devices: Devices::default(),
+                operation: Operation::Capabilities {
+                    json: sub_matches.get_flag("json"),
+                },
+            }),
             _ => {
                 let clocks = matches.get_one::<(u32, u32)>("clocks").copied();
                 let graphics_offset = matches.get_one::<i32>("offset").copied();
@@ -424,7 +436,7 @@ impl Config {
                     && power_limit.is_none()
                 {
                     return Err(Command::new(app::NAME)
-                        .error(clap::error::ErrorKind::MissingRequiredArgument, "No operation specified. Use a subcommand (info, list, reset) or provide overclock options (-c, -o, -m, -p)."));
+                        .error(clap::error::ErrorKind::MissingRequiredArgument, "No operation specified. Use a subcommand (info, list, reset, capabilities) or provide overclock options (-c, -o, -m, -p)."));
                 }
 
                 Ok(Config {
@@ -606,6 +618,25 @@ mod tests {
         ));
         assert!(matches!(config.devices, Devices::All));
         assert!(!config.operation.requires_root());
+    }
+
+    #[test]
+    fn capabilities_supports_json_without_requiring_root() {
+        for (args, expected) in [
+            (vec!["nvoc", "capabilities"], false),
+            (vec!["nvoc", "capabilities", "--json"], true),
+        ] {
+            let op = Config::try_from_iter(args).unwrap().operation;
+            assert!(!op.requires_root() && !op.requests_experimental());
+            assert!(matches!(op, Operation::Capabilities { json } if json == expected));
+        }
+        for args in [
+            vec!["nvoc", "capabilities", "-d", "0"],
+            vec!["nvoc", "capabilities", "--experimental"],
+            vec!["nvoc", "--json", "capabilities"],
+        ] {
+            assert!(Config::try_from_iter(args).is_err());
+        }
     }
 
     #[test]
@@ -1097,5 +1128,6 @@ mod tests {
         }
         .requires_root());
         assert!(!Operation::List(ListFormat::Human).requires_root());
+        assert!(!Operation::Capabilities { json: false }.requires_root());
     }
 }
