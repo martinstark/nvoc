@@ -65,10 +65,11 @@ pub fn get_power_usage_watts(device: NvmlDevice) -> Result<u32> {
     Ok(mw_to_w(power_mw))
 }
 
-/// Reset power limit to default
-pub fn reset_power_limit(device: NvmlDevice) -> Result<()> {
+/// Reset power limit to default and return it in watts
+pub fn reset_power_limit(device: NvmlDevice) -> Result<u32> {
     let default_mw = nvml::device_get_power_default_limit(device)?;
-    nvml::device_set_power_limit(device, default_mw)
+    nvml::device_set_power_limit(device, default_mw)?;
+    Ok(mw_to_w(default_mw))
 }
 
 #[inline]

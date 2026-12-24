@@ -13,14 +13,61 @@ mod json;
 mod nvml;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod rm;
+#[cfg(test)]
+mod tests;
 
 use cli::{ListFormat, Operation};
+use gpu::control::Gpu;
 use gpu::info::{collect_info, render_json_error, render_json_with_advanced, show_human};
+use gpu::outcome::{self, GpuResult, Line, Outcome, Report};
 use nvml::NvmlDevice;
 use nvml::NvmlError;
 
+/// What stopped an operation, for programs that run nvoc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorKind {
+    Permission,
+    Driver,
+    Device,
+    Unsupported,
+    Busy,
+    Lock,
+    Other,
+}
+
+impl ErrorKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Permission => "permission",
+            Self::Driver => "driver",
+            Self::Device => "device",
+            Self::Unsupported => "unsupported",
+            Self::Busy => "busy",
+            Self::Lock => "lock",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl From<&NvmlError> for ErrorKind {
+    fn from(error: &NvmlError) -> Self {
+        match error {
+            NvmlError::NoPermission => Self::Permission,
+            NvmlError::NotSupported => Self::Unsupported,
+            NvmlError::LibraryNotFound
+            | NvmlError::DriverNotLoaded
+            | NvmlError::LibRmVersionMismatch
+            | NvmlError::FunctionNotFound
+            | NvmlError::Uninitialized => Self::Driver,
+            NvmlError::NotFound | NvmlError::GpuIsLost | NvmlError::ResetRequired => Self::Device,
+            _ => Self::Other,
+        }
+    }
+}
+
 pub struct AppError {
     domain: &'static str,
+    kind: ErrorKind,
     source: Option<NvmlError>,
     message: Option<String>,
     printed: bool,
@@ -30,6 +77,7 @@ impl AppError {
     pub fn new(domain: &'static str, source: NvmlError) -> Self {
         Self {
             domain,
+            kind: ErrorKind::from(&source),
             source: Some(source),
             message: None,
             printed: false,
@@ -39,6 +87,7 @@ impl AppError {
     pub fn msg(domain: &'static str, message: String) -> Self {
         Self {
             domain,
+            kind: ErrorKind::Other,
             source: None,
             message: Some(message),
             printed: false,
@@ -48,10 +97,39 @@ impl AppError {
     pub fn printed(domain: &'static str) -> Self {
         Self {
             domain,
+            kind: ErrorKind::Other,
             source: None,
             message: None,
             printed: true,
         }
+    }
+
+    /// Set the kind, unless the error itself already gave one.
+    pub fn or_kind(mut self, kind: ErrorKind) -> Self {
+        if self.kind == ErrorKind::Other {
+            self.kind = kind;
+        }
+        self
+    }
+
+    /// The message without its domain.
+    pub fn text(&self) -> &str {
+        match (&self.source, &self.message) {
+            (Some(source), _) => source.user_message(),
+            (_, Some(msg)) => msg,
+            _ => "",
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl From<rm::StateError> for AppError {
+    fn from(error: rm::StateError) -> Self {
+        let kind = match error {
+            rm::StateError::Busy => ErrorKind::Busy,
+            _ => ErrorKind::Lock,
+        };
+        Self::msg("lock", error.to_string()).or_kind(kind)
     }
 }
 
@@ -146,43 +224,123 @@ fn run_info(devices: &[(u32, NvmlDevice)], as_json: bool, experimental: bool) ->
 }
 
 /// Run a per-device action, isolating failures and tracking aggregate success.
-fn for_each_device<F>(devices: &[(u32, NvmlDevice)], mut f: F) -> bool
-where
-    F: FnMut(u32, NvmlDevice) -> Result<(), AppError>,
-{
+fn for_each_device<D: Gpu>(
+    devices: &[(u32, D)],
+    emit: &dyn Fn(Line),
+    mut f: impl FnMut(u32, D) -> Result<(), AppError>,
+) -> bool {
     let mut all_ok = true;
     for &(idx, dev) in devices {
-        match gpu::validation::validate_blackwell_architecture(dev) {
+        match dev.validate() {
             Ok(()) => {
                 if let Err(e) = f(idx, dev) {
                     all_ok = false;
                     if !e.printed {
-                        eprintln!("{e}");
+                        emit(Line::Err(e.to_string()));
                     }
                 }
             }
             Err(e) => {
                 all_ok = false;
-                eprintln!("error[gpu {idx}]: {}", e.user_message());
+                emit(Line::Err(format!("error[gpu {idx}]: {}", e.user_message())));
             }
         }
     }
     all_ok
 }
 
-fn ordinary_tuning(
-    device: NvmlDevice,
+fn ordinary_tuning<D: Gpu>(
+    device: D,
     dry_run: bool,
     operation: impl FnOnce() -> Result<(), AppError>,
 ) -> Result<(), AppError> {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if !dry_run {
-        let uuid = nvml::device_get_uuid(device).map_err(|e| AppError::new("device", e))?;
-        return rm::with_gpu_lock(&uuid, |_| operation()).map_err(|e| AppError::msg("lock", e))?;
+    if dry_run {
+        operation()
+    } else {
+        device.locked(operation)?
     }
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    let _ = (device, dry_run);
-    operation()
+}
+
+/// Apply or reset each GPU. Text is emitted as each setting finishes; with `json`,
+/// nothing is emitted and the results are collected instead.
+fn tune<D: Gpu>(
+    devices: &[(u32, D)],
+    dry_run: bool,
+    json: Option<&mut Vec<GpuResult>>,
+    emit: &dyn Fn(Line),
+    text: fn(&Outcome) -> Vec<Line>,
+    operation: impl Fn(D, Report<'_>) -> Result<(), AppError>,
+) -> bool {
+    let Some(gpus) = json else {
+        return for_each_device(devices, emit, |idx, dev| {
+            let name = dev.name().unwrap_or_else(|_| "unknown".into());
+            emit(Line::Out(format!("gpu {idx}: {name}")));
+            ordinary_tuning(dev, dry_run, || {
+                operation(dev, &mut |o| text(&o).into_iter().for_each(emit))
+            })
+        });
+    };
+    for &(index, dev) in devices {
+        let uuid = dev.uuid().ok();
+        let mut results = Vec::new();
+        let result = dev
+            .validate()
+            .map_err(|e| AppError::new("gpu", e).or_kind(ErrorKind::Device))
+            .and_then(|()| {
+                ordinary_tuning(dev, dry_run, || operation(dev, &mut |o| results.push(o)))
+            });
+        gpus.push(GpuResult {
+            index,
+            uuid,
+            results,
+            error: result.err(),
+        });
+    }
+    gpus.iter().all(|gpu| gpu.error.is_none())
+}
+
+fn tune_all<D: Gpu>(
+    devices: &[(u32, D)],
+    operation: &Operation,
+    json: Option<&mut Vec<GpuResult>>,
+    emit: &dyn Fn(Line),
+) -> bool {
+    match operation {
+        Operation::Reset { dry_run, .. } => tune(
+            devices,
+            *dry_run,
+            json,
+            emit,
+            outcome::reset_text,
+            |dev, report| gpu::reset::reset_gpu_settings(dev, *dry_run, report),
+        ),
+        Operation::Overclock(params) => tune(
+            devices,
+            params.dry_run,
+            json,
+            emit,
+            outcome::apply_text,
+            |dev, report| gpu::overclock::apply(dev, params, report),
+        ),
+        _ => unreachable!("not a write"),
+    }
+}
+
+/// Emit the one JSON document of an apply or reset, which includes any error.
+fn finish_json(
+    dry_run: bool,
+    gpus: &[GpuResult],
+    result: Result<(), AppError>,
+    emit: &dyn Fn(Line),
+) -> Result<(), AppError> {
+    let error = result.as_ref().err().filter(|e| !e.printed);
+    emit(Line::Out(outcome::render_json(
+        dry_run,
+        result.is_ok(),
+        gpus,
+        error,
+    )));
+    result.map_err(|_| AppError::printed("json"))
 }
 
 fn run() -> Result<(), AppError> {
@@ -193,6 +351,20 @@ fn run() -> Result<(), AppError> {
 fn run_config(
     config: cli::Config,
     preview: impl FnOnce(&cli::Devices, &cli::OverclockParams) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    let Some(dry_run) = config.operation.json_dry_run() else {
+        return run_operation(config, preview, None);
+    };
+    let mut gpus = Vec::new();
+    let result = run_operation(config, preview, Some(&mut gpus));
+    finish_json(dry_run, &gpus, result, &Line::print)
+}
+
+/// `json` collects the results of an apply or reset, which then prints nothing.
+fn run_operation(
+    config: cli::Config,
+    preview: impl FnOnce(&cli::Devices, &cli::OverclockParams) -> Result<(), AppError>,
+    json: Option<&mut Vec<GpuResult>>,
 ) -> Result<(), AppError> {
     if let Operation::Capabilities { json } = config.operation {
         println!("{}", capabilities::render(json));
@@ -232,26 +404,16 @@ fn run_config(
     let devices = gpu::resolve_devices(&config.devices)?;
 
     if devices.is_empty() {
-        return Err(AppError::msg("device", "no devices selected".into()));
+        return Err(
+            AppError::msg("device", "no devices selected".into()).or_kind(ErrorKind::Device)
+        );
     }
 
     let all_ok = match config.operation {
         Operation::Info { json, experimental } => run_info(&devices, json, experimental),
-        Operation::Reset { dry_run, .. } => {
-            // reset prints "gpu N: name" header per device for clarity in multi-GPU runs
-            for_each_device(&devices, |idx, dev| {
-                let name = nvml::device_get_name(dev).unwrap_or_else(|_| "unknown".into());
-                println!("gpu {idx}: {name}");
-                ordinary_tuning(dev, dry_run, || {
-                    gpu::reset::reset_gpu_settings(dev, dry_run)
-                })
-            })
+        Operation::Reset { .. } | Operation::Overclock(_) => {
+            tune_all(&devices, &config.operation, json, &Line::print)
         }
-        Operation::Overclock(ref params) => for_each_device(&devices, |idx, dev| {
-            let name = nvml::device_get_name(dev).unwrap_or_else(|_| "unknown".into());
-            println!("gpu {idx}: {name}");
-            ordinary_tuning(dev, params.dry_run, || gpu::overclock::apply(dev, params))
-        }),
         Operation::List(_) | Operation::Capabilities { .. } => unreachable!("handled above"),
     };
 

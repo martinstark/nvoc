@@ -8,9 +8,11 @@ use crate::json;
 const SCHEMA: u32 = 1;
 
 const FEATURES: &[&str] = &[
+    "apply.json",
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     "experimental.offsets",
     "info.offset_ranges",
+    "reset.json",
 ];
 
 pub fn render(as_json: bool) -> String {
@@ -64,8 +66,10 @@ mod tests {
     }
 
     #[test]
-    fn info_offset_ranges_listed() {
-        assert!(FEATURES.contains(&"info.offset_ranges"));
+    fn json_features_listed() {
+        for feature in ["apply.json", "info.offset_ranges", "reset.json"] {
+            assert!(FEATURES.contains(&feature), "{feature}");
+        }
     }
 
     // A child process, so that no other test can have loaded NVML.
