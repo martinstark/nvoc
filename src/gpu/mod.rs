@@ -10,6 +10,7 @@ use crate::nvml::{
 };
 
 pub mod advanced;
+pub mod clock_lock;
 pub mod control;
 
 pub mod domain;

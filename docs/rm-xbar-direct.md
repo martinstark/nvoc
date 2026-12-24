@@ -45,7 +45,8 @@ verifies the full readback, graphics and memory offsets, and power limits.
 It cannot verify hidden settings or guarantee persistence after exit.
 
 If a write is interrupted or its outcome is uncertain, check `nvoc info`
-before retrying. nvoc does not save or replay settings.
+before retrying. nvoc does not replay settings. It only records the last clock
+lock, for `nvoc info --json`.
 
 ## Voltage requests
 
