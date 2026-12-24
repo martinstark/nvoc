@@ -5,6 +5,7 @@
 
 use std::process;
 
+mod capabilities;
 mod cli;
 mod constants;
 mod gpu;
@@ -193,6 +194,11 @@ fn run_config(
     config: cli::Config,
     preview: impl FnOnce(&cli::Devices, &cli::OverclockParams) -> Result<(), AppError>,
 ) -> Result<(), AppError> {
+    if let Operation::Capabilities { json } = config.operation {
+        println!("{}", capabilities::render(json));
+        return Ok(());
+    }
+
     if config.operation.requires_root() {
         gpu::validation::check_system_for_modification().map_err(|e| AppError::new("nvoc", e))?;
     }
@@ -246,7 +252,7 @@ fn run_config(
             println!("gpu {idx}: {name}");
             ordinary_tuning(dev, params.dry_run, || gpu::overclock::apply(dev, params))
         }),
-        Operation::List(_) => unreachable!("handled above"),
+        Operation::List(_) | Operation::Capabilities { .. } => unreachable!("handled above"),
     };
 
     if !all_ok {
