@@ -4,7 +4,7 @@ use crate::gpu::domain::{get_power_info, get_power_usage_watts};
 use crate::json;
 use crate::nvml::{
     device_get_clock_info, device_get_clock_offsets, device_get_name, device_get_temperature,
-    device_get_uuid, NvmlClockType, NvmlDevice, Result,
+    device_get_uuid, NvmlClockOffset, NvmlClockType, NvmlDevice, Result,
 };
 
 /// Snapshot of all per-GPU info fields. `None` means the underlying query was unavailable
@@ -16,8 +16,10 @@ pub struct GpuInfoSnapshot {
     pub uuid: String,
     pub gpu_clock_mhz: Option<u32>,
     pub gpu_offset_mhz: Option<i32>,
+    pub gpu_offset_range_mhz: Option<(i32, i32)>,
     pub mem_clock_mhz: Option<u32>,
     pub mem_offset_mhz: Option<i32>,
+    pub mem_offset_range_mhz: Option<(i32, i32)>,
     pub xbar_offset_mhz: Option<f64>,
     pub sys_offset_mhz: Option<f64>,
     pub xbar_msvdd_offset_mv: Option<f64>,
@@ -29,6 +31,23 @@ pub struct GpuInfoSnapshot {
     pub power_min_w: Option<u32>,
     pub power_default_w: Option<u32>,
     pub power_max_w: Option<u32>,
+}
+
+impl GpuInfoSnapshot {
+    fn read_offsets(&mut self, query: impl Fn(NvmlClockType) -> Result<NvmlClockOffset>) {
+        let gpu = query(NvmlClockType::Graphics).ok();
+        let mem = query(NvmlClockType::Memory).ok();
+        self.gpu_offset_mhz = gpu.map(|o| o.clockOffsetMHz);
+        self.gpu_offset_range_mhz = gpu.and_then(offset_range);
+        self.mem_offset_mhz = mem.map(|o| o.clockOffsetMHz);
+        self.mem_offset_range_mhz = mem.and_then(offset_range);
+    }
+}
+
+/// `(min, max)`. NVML leaves both at 0 when it has no range to report.
+fn offset_range(offset: NvmlClockOffset) -> Option<(i32, i32)> {
+    let range = (offset.minClockOffsetMHz, offset.maxClockOffsetMHz);
+    (range != (0, 0)).then_some(range)
 }
 
 /// Reuse configured offsets from the optional measurement query.
@@ -64,18 +83,16 @@ pub fn collect_gpu_info(device: NvmlDevice, index: u32) -> Result<GpuInfoSnapsho
     let uuid = device_get_uuid(device).unwrap_or_default();
     let power = get_power_info(device).ok();
 
-    Ok(GpuInfoSnapshot {
+    let mut snap = GpuInfoSnapshot {
         index,
         name,
         uuid,
         gpu_clock_mhz: device_get_clock_info(device, NvmlClockType::Graphics).ok(),
-        gpu_offset_mhz: device_get_clock_offsets(device, NvmlClockType::Graphics)
-            .ok()
-            .map(|o| o.clockOffsetMHz),
+        gpu_offset_mhz: None,
+        gpu_offset_range_mhz: None,
         mem_clock_mhz: device_get_clock_info(device, NvmlClockType::Memory).ok(),
-        mem_offset_mhz: device_get_clock_offsets(device, NvmlClockType::Memory)
-            .ok()
-            .map(|o| o.clockOffsetMHz),
+        mem_offset_mhz: None,
+        mem_offset_range_mhz: None,
         xbar_offset_mhz: None,
         sys_offset_mhz: None,
         xbar_msvdd_offset_mv: None,
@@ -87,7 +104,9 @@ pub fn collect_gpu_info(device: NvmlDevice, index: u32) -> Result<GpuInfoSnapsho
         power_min_w: power.as_ref().map(|p| p.min_watts),
         power_default_w: power.as_ref().map(|p| p.default_watts),
         power_max_w: power.as_ref().map(|p| p.max_watts),
-    })
+    };
+    snap.read_offsets(|clock| device_get_clock_offsets(device, clock));
+    Ok(snap)
 }
 
 fn show_field<T: std::fmt::Display>(label: &str, unit: &str, val: Option<T>) {
@@ -153,8 +172,12 @@ fn render_json_fields(snap: &GpuInfoSnapshot, fields: &str) -> String {
             "\"uuid\":{uuid},",
             "\"gpu_clock_mhz\":{gc},",
             "\"gpu_offset_mhz\":{go},",
+            "\"gpu_offset_min_mhz\":{gomin},",
+            "\"gpu_offset_max_mhz\":{gomax},",
             "\"mem_clock_mhz\":{mc},",
             "\"mem_offset_mhz\":{mo},",
+            "\"mem_offset_min_mhz\":{momin},",
+            "\"mem_offset_max_mhz\":{momax},",
             "\"temp_c\":{t},",
             "\"power_w\":{p},",
             "\"power_limit_w\":{plw},",
@@ -169,8 +192,12 @@ fn render_json_fields(snap: &GpuInfoSnapshot, fields: &str) -> String {
         uuid = json::quoted(&snap.uuid),
         gc = json::opt_num(snap.gpu_clock_mhz),
         go = json::opt_num(snap.gpu_offset_mhz),
+        gomin = json::opt_num(snap.gpu_offset_range_mhz.map(|r| r.0)),
+        gomax = json::opt_num(snap.gpu_offset_range_mhz.map(|r| r.1)),
         mc = json::opt_num(snap.mem_clock_mhz),
         mo = json::opt_num(snap.mem_offset_mhz),
+        momin = json::opt_num(snap.mem_offset_range_mhz.map(|r| r.0)),
+        momax = json::opt_num(snap.mem_offset_range_mhz.map(|r| r.1)),
         t = json::opt_num(snap.temp_c),
         p = json::opt_num(snap.power_w),
         plw = json::opt_num(snap.power_limit_w),
@@ -195,6 +222,8 @@ pub fn render_json_error(index: u32, name: &str, message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nvml::{NvmlError, NvmlPerfState};
+    use serde_json::json;
 
     #[test]
     fn ordinary_info_adds_configured_offsets_only_to_cli_json() {
@@ -228,8 +257,10 @@ mod tests {
             uuid: format!("GPU-abc-{index}"),
             gpu_clock_mhz: Some(1080),
             gpu_offset_mhz: Some(856),
+            gpu_offset_range_mhz: Some((-1000, 1000)),
             mem_clock_mhz: Some(810),
             mem_offset_mhz: Some(2000),
+            mem_offset_range_mhz: Some((-2000, 6000)),
             xbar_offset_mhz: Some(100.0),
             sys_offset_mhz: Some(-1.25),
             xbar_msvdd_offset_mv: Some(0.125),
@@ -251,8 +282,10 @@ mod tests {
             uuid: "GPU-x".into(),
             gpu_clock_mhz: None,
             gpu_offset_mhz: None,
+            gpu_offset_range_mhz: None,
             mem_clock_mhz: None,
             mem_offset_mhz: None,
+            mem_offset_range_mhz: None,
             xbar_offset_mhz: None,
             sys_offset_mhz: None,
             xbar_msvdd_offset_mv: None,
@@ -265,6 +298,80 @@ mod tests {
             power_default_w: None,
             power_max_w: None,
         }
+    }
+
+    /// Offset fields of the JSON built from what NVML returned, as `[offset, min, max]`.
+    fn offsets_json(
+        gpu: Result<[i32; 3]>,
+        mem: Result<[i32; 3]>,
+    ) -> (serde_json::Value, serde_json::Value) {
+        let queried = std::cell::RefCell::new(Vec::new());
+        let mut snap = empty_snapshot(0);
+        snap.read_offsets(|clock| {
+            queried.borrow_mut().push(clock);
+            let [offset, min, max] = match clock {
+                NvmlClockType::Graphics => gpu.clone()?,
+                NvmlClockType::Memory => mem.clone()?,
+            };
+            Ok(NvmlClockOffset {
+                minClockOffsetMHz: min,
+                maxClockOffsetMHz: max,
+                ..NvmlClockOffset::new_v1(clock, NvmlPerfState::P0, offset)
+            })
+        });
+        assert_eq!(
+            queried.into_inner(),
+            [NvmlClockType::Graphics, NvmlClockType::Memory],
+            "one query per clock"
+        );
+        let doc: serde_json::Value = serde_json::from_str(&render_json(&snap)).unwrap();
+        let fields = |clock: &str| {
+            ["", "_min", "_max"]
+                .map(|end| doc.get(format!("{clock}_offset{end}_mhz")).unwrap().clone())
+                .to_vec()
+                .into()
+        };
+        (fields("gpu"), fields("mem"))
+    }
+
+    #[test]
+    fn offsets_and_ranges_reach_their_own_keys() {
+        assert_eq!(
+            offsets_json(Ok([856, -1000, 1001]), Ok([2000, -2000, 6000])),
+            (json!([856, -1000, 1001]), json!([2000, -2000, 6000]))
+        );
+    }
+
+    #[test]
+    fn offset_range_is_null_when_both_ends_are_zero() {
+        assert_eq!(
+            offsets_json(Ok([856, 0, 0]), Ok([2000, -2000, 6000])),
+            (json!([856, null, null]), json!([2000, -2000, 6000]))
+        );
+        assert_eq!(
+            offsets_json(Ok([0, -1000, 1000]), Ok([0, 0, 0])),
+            (json!([0, -1000, 1000]), json!([0, null, null]))
+        );
+    }
+
+    #[test]
+    fn offset_range_with_one_zero_end_is_kept() {
+        assert_eq!(
+            offsets_json(Ok([0, 0, 1000]), Ok([0, -2000, 0])),
+            (json!([0, 0, 1000]), json!([0, -2000, 0]))
+        );
+    }
+
+    #[test]
+    fn failed_offset_query_is_null_for_that_clock_only() {
+        assert_eq!(
+            offsets_json(Err(NvmlError::NotSupported), Ok([2000, -2000, 6000])),
+            (json!([null, null, null]), json!([2000, -2000, 6000]))
+        );
+        assert_eq!(
+            offsets_json(Ok([856, -1000, 1000]), Err(NvmlError::NotSupported)),
+            (json!([856, -1000, 1000]), json!([null, null, null]))
+        );
     }
 
     /// Naive JSON validator: each `{` must be balanced by `}`, `[`/`]` likewise,
@@ -337,8 +444,12 @@ mod tests {
             "\"uuid\"",
             "\"gpu_clock_mhz\"",
             "\"gpu_offset_mhz\"",
+            "\"gpu_offset_min_mhz\"",
+            "\"gpu_offset_max_mhz\"",
             "\"mem_clock_mhz\"",
             "\"mem_offset_mhz\"",
+            "\"mem_offset_min_mhz\"",
+            "\"mem_offset_max_mhz\"",
             "\"temp_c\"",
             "\"power_w\"",
             "\"power_limit_w\"",

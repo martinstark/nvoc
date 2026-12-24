@@ -152,6 +152,10 @@ power range: 400W-575W (600W hard limit)
 nvoc info --json
 ```
 
+The JSON also has the offset ranges NVML reports for `-o` and `-m`, as
+`gpu_offset_min_mhz`, `gpu_offset_max_mhz`, `mem_offset_min_mhz` and
+`mem_offset_max_mhz`. They are `null` if NVML reports no range.
+
 ### Experimental XBAR and SYS offsets
 
 > **Warning:** XBAR and SYS use an undocumented NVIDIA interface. A driver
@@ -193,7 +197,7 @@ nvoc list --json
 ```
 $ nvoc capabilities
 version: 0.4.0
-features: experimental.offsets
+features: experimental.offsets, info.offset_ranges
 ```
 
 ```bash

@@ -10,6 +10,7 @@ const SCHEMA: u32 = 1;
 const FEATURES: &[&str] = &[
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     "experimental.offsets",
+    "info.offset_ranges",
 ];
 
 pub fn render(as_json: bool) -> String {
@@ -60,6 +61,11 @@ mod tests {
             FEATURES.contains(&"experimental.offsets"),
             cfg!(all(target_os = "linux", target_arch = "x86_64"))
         );
+    }
+
+    #[test]
+    fn info_offset_ranges_listed() {
+        assert!(FEATURES.contains(&"info.offset_ranges"));
     }
 
     // A child process, so that no other test can have loaded NVML.
