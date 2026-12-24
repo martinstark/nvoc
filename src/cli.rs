@@ -57,15 +57,25 @@ pub struct OverclockParams {
     pub memory_offset: Option<i32>,
     pub power_limit: Option<u32>,
     pub dry_run: bool,
+    pub json: bool,
 }
 
 #[derive(Debug)]
 pub enum Operation {
-    Info { json: bool, experimental: bool },
-    Reset { experimental: bool, dry_run: bool },
+    Info {
+        json: bool,
+        experimental: bool,
+    },
+    Reset {
+        experimental: bool,
+        dry_run: bool,
+        json: bool,
+    },
     Overclock(OverclockParams),
     List(ListFormat),
-    Capabilities { json: bool },
+    Capabilities {
+        json: bool,
+    },
 }
 
 impl Operation {
@@ -87,6 +97,15 @@ impl Operation {
             Operation::Reset { dry_run, .. } => !dry_run,
             Operation::Overclock(params) => !params.dry_run,
             _ => false,
+        }
+    }
+
+    /// The `dry_run` of an apply or reset that reports as JSON.
+    pub fn json_dry_run(&self) -> Option<bool> {
+        match self {
+            Operation::Reset { dry_run, json, .. } => json.then_some(*dry_run),
+            Operation::Overclock(params) => params.json.then_some(params.dry_run),
+            _ => None,
         }
     }
 }
@@ -296,7 +315,8 @@ impl Config {
                     .about("Reset GPU to defaults")
                     .arg(experimental_arg())
                     .arg(devices_arg())
-                    .arg(dry_run_arg()),
+                    .arg(dry_run_arg())
+                    .arg(json_arg().conflicts_with("experimental")),
             )
             .subcommand(
                 Command::new("info")
@@ -380,6 +400,7 @@ impl Config {
             )
             .arg(devices_arg())
             .arg(dry_run_arg())
+            .arg(json_arg().conflicts_with("experimental"))
             .try_get_matches_from(args)?;
 
         match matches.subcommand() {
@@ -391,6 +412,7 @@ impl Config {
                 operation: Operation::Reset {
                     experimental: sub_matches.get_flag("experimental"),
                     dry_run: sub_matches.get_flag("dry-run"),
+                    json: sub_matches.get_flag("json"),
                 },
             }),
             Some(("info", sub_matches)) => Ok(Config {
@@ -454,6 +476,7 @@ impl Config {
                         memory_offset,
                         power_limit,
                         dry_run: matches.get_flag("dry-run"),
+                        json: matches.get_flag("json"),
                     }),
                 })
             }
@@ -636,6 +659,37 @@ mod tests {
             vec!["nvoc", "--json", "capabilities"],
         ] {
             assert!(Config::try_from_iter(args).is_err());
+        }
+    }
+
+    #[test]
+    fn apply_and_reset_support_json_except_with_experimental() {
+        for (args, expected) in [
+            ("-o 100", None),
+            ("-o 100 --json", Some(false)),
+            ("-c 200,2800 -m 5 -p 90 -d all --json --dry-run", Some(true)),
+            ("reset --dry-run", None),
+            ("reset --json", Some(false)),
+            ("reset --json -d 0 --dry-run", Some(true)),
+        ] {
+            let op = Config::try_from_iter(["nvoc"].into_iter().chain(args.split(' ')))
+                .unwrap()
+                .operation;
+            assert_eq!(op.json_dry_run(), expected, "{args}");
+            assert_eq!(op.requires_root(), !args.contains("--dry-run"), "{args}");
+        }
+        for args in [
+            "--json",
+            "--json --dry-run",
+            "--json reset",
+            "--experimental -x 100 --json",
+            "--experimental -x 100 -o 5 --dry-run --json",
+            "reset --experimental --json",
+            "reset --experimental --dry-run --json",
+        ] {
+            let error =
+                Config::try_from_iter(["nvoc"].into_iter().chain(args.split(' '))).expect_err(args);
+            assert_eq!(error.exit_code(), 2, "{args}");
         }
     }
 
@@ -1082,7 +1136,8 @@ mod tests {
     fn dry_run_operations_do_not_require_root() {
         assert!(!Operation::Reset {
             experimental: false,
-            dry_run: true
+            dry_run: true,
+            json: false
         }
         .requires_root());
         assert!(!Operation::Overclock(OverclockParams {
@@ -1095,6 +1150,7 @@ mod tests {
             memory_offset: None,
             power_limit: None,
             dry_run: true,
+            json: false,
         })
         .requires_root());
     }
@@ -1103,7 +1159,8 @@ mod tests {
     fn mutating_operations_require_root() {
         assert!(Operation::Reset {
             experimental: false,
-            dry_run: false
+            dry_run: false,
+            json: false
         }
         .requires_root());
         assert!(Operation::Overclock(OverclockParams {
@@ -1116,6 +1173,7 @@ mod tests {
             memory_offset: None,
             power_limit: None,
             dry_run: false,
+            json: false,
         })
         .requires_root());
     }

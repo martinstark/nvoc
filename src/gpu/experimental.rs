@@ -1,6 +1,7 @@
 //! Clock queries use the verified NVML owner. Legacy operations keep their own handles.
 use super::{
     domain::{mw_to_w, PowerInfo},
+    outcome::{apply_text, reset_text, Line},
     resolve_with,
 };
 use crate::{
@@ -11,6 +12,10 @@ use crate::{
 
 fn error(message: String) -> AppError {
     AppError::msg("experimental", message)
+}
+
+fn print(lines: Vec<Line>) {
+    lines.into_iter().for_each(Line::print);
 }
 
 fn request(params: &OverclockParams) -> rm::Request {
@@ -123,7 +128,7 @@ pub(crate) fn apply(spec: &Devices, params: &OverclockParams) -> Result<(), AppE
                         .map_err(|e| e.user_message().to_string())?;
                     super::validation::validate_blackwell_architecture(dev)
                         .map_err(|e| e.user_message().to_string())?;
-                    super::overclock::apply(dev, params)
+                    super::overclock::apply(dev, params, &mut |o| print(apply_text(&o)))
                         .map_err(|e| format!("{e}, skipping experimental offsets"))?;
                     applied = true;
                 }
@@ -140,7 +145,8 @@ pub(crate) fn apply(spec: &Devices, params: &OverclockParams) -> Result<(), AppE
                 println!("{line}");
             }
             Ok(())
-        })?
+        })
+        .map_err(|e| e.to_string())?
     })
 }
 
@@ -153,7 +159,7 @@ pub(crate) fn reset(spec: &Devices, dry_run: bool) -> Result<(), AppError> {
         if devices.is_empty() {
             return Err(error("no devices selected".into()));
         }
-        let ok = crate::for_each_device(&devices, |idx, dev| {
+        let ok = crate::for_each_device(&devices, &Line::print, |idx, dev| {
             let name = crate::nvml::device_get_name(dev).unwrap_or_else(|_| "unknown".into());
             println!("gpu {idx}: {name}");
             let uuid = crate::nvml::device_get_uuid(dev).map_err(|e| AppError::new("device", e))?;
@@ -164,7 +170,8 @@ pub(crate) fn reset(spec: &Devices, dry_run: bool) -> Result<(), AppError> {
                 }
                 Ok(selected)
             };
-            let ordinary = || super::reset::reset_gpu_settings(dev, dry_run);
+            let ordinary =
+                || super::reset::reset_gpu_settings(dev, dry_run, &mut |o| print(reset_text(&o)));
             if dry_run {
                 return reset_both(
                     idx,
@@ -203,7 +210,7 @@ pub(crate) fn reset(spec: &Devices, dry_run: bool) -> Result<(), AppError> {
                 }
                 result
             })
-            .map_err(|e| AppError::msg("lock", e))?
+            .map_err(AppError::from)?
         });
         if ok {
             Ok(())

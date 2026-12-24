@@ -1,69 +1,31 @@
 //! GPU reset operations
 //!
 //! Unlike other operations that bail on first error, reset attempts all
-//! operations and reports individual failures. Errors are printed at the
-//! call site rather than bubbled up because the caller needs to see each
-//! failure as it continues through remaining operations.
+//! operations and reports individual failures. The returned error is marked
+//! as printed because the report already has each failure.
 
 use crate::constants::clocks;
-use crate::gpu::domain::reset_power_limit;
-use crate::nvml::{
-    device_reset_gpu_locked_clocks, device_reset_memory_locked_clocks, device_set_clock_offset,
-    device_set_memory_vf_offset, NvmlClockType, NvmlDevice, NvmlPerfState, Result,
-};
+use crate::gpu::control::Gpu;
+use crate::gpu::outcome::{Outcome, Report, Setting, Status};
 use crate::AppError;
 
-fn try_reset(domain: &str, f: impl FnOnce() -> Result<()>) -> bool {
-    match f() {
-        Ok(()) => {
-            println!("{domain}: reset");
-            true
-        }
-        Err(e) => {
-            eprintln!("error[{domain}]: {}", e.user_message());
-            false
-        }
-    }
-}
-
-pub fn reset_gpu_settings(device: NvmlDevice, dry_run: bool) -> std::result::Result<(), AppError> {
-    if dry_run {
-        println!("gpu clocks: reset (dry run)");
-        println!("mem clocks: reset (dry run)");
-        println!(
-            "gpu offset: {:+}MHz (dry run)",
-            clocks::DEFAULT_GRAPHICS_OFFSET
-        );
-        println!(
-            "mem offset: {:+}MHz (dry run)",
-            clocks::DEFAULT_MEMORY_OFFSET
-        );
-        println!("power limit: default (dry run)");
-        return Ok(());
-    }
-
+pub fn reset_gpu_settings<D: Gpu>(
+    device: D,
+    dry_run: bool,
+    report: Report<'_>,
+) -> Result<(), AppError> {
     let mut ok = true;
-
-    ok &= try_reset("gpu clocks", || device_reset_gpu_locked_clocks(device));
-    ok &= try_reset("mem clocks", || device_reset_memory_locked_clocks(device));
-
-    if !try_reset("gpu offset", || {
-        device_set_clock_offset(
-            device,
-            NvmlClockType::Graphics,
-            NvmlPerfState::P0,
-            clocks::DEFAULT_GRAPHICS_OFFSET,
-        )
-    }) {
-        eprintln!("  hint: clocks may remain elevated, try sudo nvoc -o 0");
-        ok = false;
+    for setting in [
+        Setting::UnlockGpuClocks,
+        Setting::UnlockMemClocks,
+        Setting::GpuOffset(clocks::DEFAULT_GRAPHICS_OFFSET),
+        Setting::MemOffset(clocks::DEFAULT_MEMORY_OFFSET),
+        Setting::DefaultPowerLimit { watts: None },
+    ] {
+        let outcome = Outcome::run(device, setting, dry_run);
+        ok &= !matches!(outcome.status, Status::Failed(_));
+        report(outcome);
     }
-
-    ok &= try_reset("mem offset", || {
-        device_set_memory_vf_offset(device, clocks::DEFAULT_MEMORY_OFFSET)
-    });
-
-    ok &= try_reset("power limit", || reset_power_limit(device));
 
     if !ok {
         return Err(AppError::printed("reset"));

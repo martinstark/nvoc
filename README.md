@@ -66,7 +66,7 @@ Info and dry runs take no lock. Other tuning tools can still interfere.
 # use device flag on multi gpu systems, defaults to device 0
 -d, --device <SELECTOR>      # gpu device selector:
                              # index | uuid | name:pattern | regex:pattern | all
---json                       # emit json output (info, list, capabilities)
+--json                       # emit json output (not for experimental writes)
 --uuid                       # emit device uuids separated by line break (list)
 --dry-run                    # preview changes
 
@@ -126,6 +126,38 @@ sudo nvoc -d "r:5060( Ti)?" -o 100
 ```
 
 Power limits are percentages of the GPU's default power limit. `nvoc` does not enforce a fixed percentage range; the card's NVML min/max power limits decide the effective watts.
+
+### Results as JSON
+
+```bash
+sudo nvoc -o 200 -m 9000 -p 105 --json
+sudo nvoc reset --json
+```
+
+```json
+{"dry_run":false,"ok":false,"gpus":[{"index":0,"uuid":"GPU-1234...","results":[
+  {"setting":"gpu_offset","status":"applied","requested_mhz":200},
+  {"setting":"mem_offset","status":"failed","requested_mhz":9000,"error":"invalid argument"},
+  {"setting":"power_limit","status":"skipped","requested_percent":105}
+]}]}
+```
+
+- `setting` is `gpu_clocks`, `gpu_offset`, `mem_offset`, `power_limit` or, for
+  reset only, `mem_clocks`. A power reset has `requested_percent` 100.
+- `status` is `applied`, `failed`, `skipped` (after a failure) or `preview`
+  (`--dry-run`).
+- `actual_w` is the power limit nvoc sent or would send, in watts after
+  clamping to the card's limits. It is not read back from the card. Only
+  `applied` and `preview` have it, and `reset --dry-run` does not.
+- An error that stops a whole GPU is in its entry, and one before any GPU is
+  reached is at the top level. Both have `error` and `error_kind`:
+  `permission`, `driver`, `device`, `unsupported`, `busy`, `lock` or `other`.
+- The output is one document (one line, wrapped here). Nothing is printed until
+  the end, so if there is no document, the result is unknown.
+- Errors in the document are not repeated on stderr. Exit codes are the same as
+  without `--json`.
+- Usage errors, including `--json` with `--experimental`, exit 2 with text on
+  stderr and no document.
 
 ### Info
 
@@ -197,7 +229,7 @@ nvoc list --json
 ```
 $ nvoc capabilities
 version: 0.4.0
-features: experimental.offsets, info.offset_ranges
+features: apply.json, experimental.offsets, info.offset_ranges, reset.json
 ```
 
 ```bash

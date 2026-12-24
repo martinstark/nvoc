@@ -12,7 +12,7 @@ use std::{
 };
 
 #[derive(Debug)]
-pub(super) enum StateError {
+pub(crate) enum StateError {
     Io(io::Error),
     Invalid(&'static str),
     Busy,

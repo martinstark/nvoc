@@ -19,13 +19,12 @@ pub(crate) use clock_domains::direct::Request;
 pub(crate) use clock_domains::{configured_offsets, discover, Snapshot};
 pub(crate) use error::RmError;
 pub(crate) use held::setter::live::set_offset;
+pub(crate) use lock::StateError;
 
 /// Every CLI writer takes the same nonblocking per-UUID lock.
 pub(crate) fn with_gpu_lock<R>(
     uuid: &str,
     operation: impl FnOnce(&mut lock::LockedGpu<'_>) -> R,
-) -> Result<R, String> {
-    lock::Store::open()
-        .and_then(|store| store.with_lock(uuid, operation))
-        .map_err(|e| e.to_string())
+) -> Result<R, StateError> {
+    lock::Store::open().and_then(|store| store.with_lock(uuid, operation))
 }

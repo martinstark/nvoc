@@ -10,6 +10,7 @@ use crate::nvml::{
 };
 
 pub mod advanced;
+pub mod control;
 
 pub mod domain;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -27,6 +28,7 @@ pub mod experimental {
     }
 }
 pub mod info;
+pub mod outcome;
 pub mod overclock;
 pub mod power;
 pub mod reset;
@@ -66,7 +68,7 @@ pub fn init_nvml() -> std::result::Result<(), crate::AppError> {
 }
 
 pub fn init_with_cleanup() -> std::result::Result<CleanupGuard, crate::AppError> {
-    init_nvml()?;
+    init_nvml().map_err(|e| e.or_kind(crate::ErrorKind::Driver))?;
     Ok(CleanupGuard)
 }
 
@@ -146,6 +148,7 @@ pub fn resolve_devices(
         },
         |device| device_get_name(device).map_err(error),
     )
+    .map_err(|e| e.or_kind(crate::ErrorKind::Device))
 }
 
 pub(crate) fn resolve_with<D: Copy>(
