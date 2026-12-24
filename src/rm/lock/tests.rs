@@ -5,7 +5,7 @@ use std::{
     os::{
         fd::AsRawFd,
         unix::{
-            fs::{symlink, DirBuilderExt},
+            fs::{symlink, DirBuilderExt, PermissionsExt},
             net::UnixStream,
         },
     },
@@ -14,11 +14,11 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-const UUID: &str = "GPU-12345678-1234-1234-1234-123456789abd";
-const OTHER_UUID: &str = "GPU-12345678-1234-1234-1234-123456789abe";
-struct Temp(PathBuf);
+pub(super) const UUID: &str = "GPU-12345678-1234-1234-1234-123456789abd";
+pub(super) const OTHER_UUID: &str = "GPU-12345678-1234-1234-1234-123456789abe";
+pub(crate) struct Temp(pub(crate) PathBuf);
 impl Temp {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "nvoc-state-test-{}-{}",
@@ -33,6 +33,11 @@ impl Temp {
             "gpu-{}{suffix}",
             digest(UUID.to_ascii_lowercase().as_bytes())
         ))
+    }
+}
+impl Default for Temp {
+    fn default() -> Self {
+        Self::new()
     }
 }
 impl Drop for Temp {
@@ -219,4 +224,20 @@ fn symlinked_lock_is_refused() {
     let store = Store::for_test(&temp.0).unwrap();
     symlink("missing", temp.path(".lock")).unwrap();
     assert!(store.lock(UUID).is_err());
+}
+
+#[test]
+fn lock_directory_and_file_must_stay_private() {
+    let temp = Temp::new();
+    let set = |path: PathBuf, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let store = Store::for_test(&temp.0).unwrap();
+    drop(store.lock(UUID).unwrap());
+    set(temp.path(".lock"), 0o644);
+    assert!(store.lock(UUID).is_err());
+    set(temp.path(".lock"), 0o600);
+    assert!(store.lock(UUID).is_ok());
+    set(temp.0.join("nvoc"), 0o755);
+    assert!(Store::for_test(&temp.0).is_err());
 }

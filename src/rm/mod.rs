@@ -19,7 +19,9 @@ pub(crate) use clock_domains::direct::Request;
 pub(crate) use clock_domains::{configured_offsets, discover, Snapshot};
 pub(crate) use error::RmError;
 pub(crate) use held::setter::live::set_offset;
-pub(crate) use lock::StateError;
+#[cfg(test)]
+pub(crate) use lock::tests::Temp;
+pub(crate) use lock::{ClockRecord, StateError};
 
 /// Every CLI writer takes the same nonblocking per-UUID lock.
 pub(crate) fn with_gpu_lock<R>(

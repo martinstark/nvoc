@@ -1,17 +1,37 @@
 //! Apply and reset against fake GPUs. Nothing here reaches NVML or the real lock.
 
 use super::*;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use crate::gpu::clock_lock::ClockLock;
 use crate::gpu::domain::PowerInfo;
 use crate::nvml::Result as NvmlResult;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 
+fn uuid(id: u32) -> String {
+    format!("GPU-00000000-0000-0000-0000-{id:012}")
+}
+
 /// `fail` holds (gpu, call, error). `log` holds GPU calls and emitted lines in order.
+/// `run` is the temporary directory that stands in for /run.
 #[derive(Default)]
 struct World {
     log: RefCell<Vec<String>>,
     fail: Vec<(u32, &'static str, NvmlError)>,
     lock_error: Option<(u32, fn() -> AppError)>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    run: rm::Temp,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl World {
+    fn record(&self, id: u32) -> Option<ClockLock> {
+        rm::ClockRecord::read_for_test(&self.run.0, &uuid(id))
+    }
+
+    fn records_dir(&self) -> std::path::PathBuf {
+        self.run.0.join("nvoc-public")
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -37,6 +57,12 @@ impl Fake<'_> {
         }
     }
 
+    /// The old record is gone before the clocks change, and the new one is not there yet.
+    fn check_no_record(self) {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert_eq!(self.world.record(self.id), None);
+    }
+
     fn call(self, name: &str, args: impl std::fmt::Display) -> NvmlResult<()> {
         self.log(format!("{} {name} {args}", self.id).trim_end().into());
         self.check(name)
@@ -53,7 +79,7 @@ impl Gpu for Fake<'_> {
     }
     fn uuid(self) -> NvmlResult<String> {
         self.check("uuid")?;
-        Ok(format!("GPU-{}", self.id))
+        Ok(uuid(self.id))
     }
     fn locked<R>(self, operation: impl FnOnce() -> R) -> Result<R, AppError> {
         if let Some((_, error)) = self.world.lock_error.filter(|(id, _)| *id == self.id) {
@@ -63,6 +89,20 @@ impl Gpu for Fake<'_> {
         let result = operation();
         self.log(format!("{} unlocked", self.id));
         Ok(result)
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn clock_record(self, uuid: &str) -> Result<rm::ClockRecord, rm::StateError> {
+        let count = |event: &str| {
+            let entry = format!("{} {event}", self.id);
+            self.world
+                .log
+                .borrow()
+                .iter()
+                .filter(|e| **e == entry)
+                .count()
+        };
+        assert_eq!(count("locked"), count("unlocked") + 1, "needs the GPU lock");
+        rm::ClockRecord::for_test(&self.world.run.0, uuid)
     }
     fn power_info(self) -> NvmlResult<PowerInfo> {
         self.check("power_info")?;
@@ -74,9 +114,11 @@ impl Gpu for Fake<'_> {
         })
     }
     fn lock_gpu_clocks(self, min: u32, max: u32) -> NvmlResult<()> {
+        self.check_no_record();
         self.call("lock_gpu_clocks", format!("{min} {max}"))
     }
     fn unlock_gpu_clocks(self) -> NvmlResult<()> {
+        self.check_no_record();
         self.call("unlock_gpu_clocks", "")
     }
     fn unlock_mem_clocks(self) -> NvmlResult<()> {
@@ -227,7 +269,7 @@ fn json_success() {
         assert_eq!(
             document,
             json!({"dry_run": false, "ok": true,
-                "gpus": [{"index": 0, "uuid": "GPU-0", "results": results}]})
+                "gpus": [{"index": 0, "uuid": uuid(0), "results": results}]})
         );
     }
 }
@@ -264,7 +306,7 @@ fn json_apply_skips_settings_after_a_failure() {
         assert_eq!(
             document,
             json!({"dry_run": false, "ok": false,
-                "gpus": [{"index": 0, "uuid": "GPU-0", "results": apply_results(statuses)}]}),
+                "gpus": [{"index": 0, "uuid": uuid(0), "results": apply_results(statuses)}]}),
             "{call}"
         );
     }
@@ -301,7 +343,7 @@ fn json_dry_run_only_previews() {
         assert_eq!(
             document,
             json!({"dry_run": true, "ok": true,
-                "gpus": [{"index": 0, "uuid": "GPU-0", "results": results}]})
+                "gpus": [{"index": 0, "uuid": uuid(0), "results": results}]})
         );
     }
 }
@@ -374,7 +416,7 @@ fn json_unsupported_gpu_is_not_written() {
         assert!(log.iter().all(|call| call.starts_with("2 ")), "{log:?}");
         assert_eq!(
             document["gpus"][0],
-            json!({"index": 0, "uuid": "GPU-0", "results": [],
+            json!({"index": 0, "uuid": uuid(0), "results": [],
                 "error": "not supported by this gpu", "error_kind": "unsupported"})
         );
         assert_eq!(
@@ -415,7 +457,7 @@ fn lock_errors_stop_one_gpu() {
         assert_eq!(log, ["1 locked", "1 set_gpu_offset 100", "1 unlocked"]);
         assert_eq!(
             document["gpus"][0],
-            json!({"index": 0, "uuid": "GPU-0", "results": [], "error": text, "error_kind": kind})
+            json!({"index": 0, "uuid": uuid(0), "results": [], "error": text, "error_kind": kind})
         );
         assert_eq!(document["gpus"][1]["results"][0]["status"], "applied");
 
@@ -658,7 +700,7 @@ fn lines_reach_the_right_stream() {
         ),
         (
             "-o 1 --json",
-            "{\"dry_run\":false,\"ok\":false,\"gpus\":[{\"index\":0,\"uuid\":\"GPU-0\",\"results\":\
+            "{\"dry_run\":false,\"ok\":false,\"gpus\":[{\"index\":0,\"uuid\":\"GPU-00000000-0000-0000-0000-000000000000\",\"results\":\
              [{\"setting\":\"gpu_offset\",\"status\":\"failed\",\"requested_mhz\":1,\
              \"error\":\"invalid argument\"}]}]}\n",
             String::new(),
@@ -674,5 +716,186 @@ fn lines_reach_the_right_stream() {
         // The test harness prints its own lines around these.
         assert!(actual.contains(stdout), "{args}: {actual}");
         assert_eq!(String::from_utf8(output.stderr).unwrap(), stderr, "{args}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod clock_record {
+    use super::*;
+    use std::fs;
+
+    const LOCKED: Option<ClockLock> = Some(ClockLock::Locked {
+        min: 200,
+        max: 2800,
+    });
+    const UNLOCKED: Option<ClockLock> = Some(ClockLock::Unlocked);
+
+    /// `Fake` also checks that no record is there while the clocks change.
+    #[test]
+    fn follows_apply_and_reset() {
+        for json in ["", " --json"] {
+            let world = World::default();
+            assert_eq!(world.record(0), None);
+            for (args, expected) in [
+                (APPLY, LOCKED),
+                ("reset", UNLOCKED),
+                ("reset", UNLOCKED),
+                ("-c 200,2800", LOCKED),
+                (
+                    "-c 300,2900",
+                    Some(ClockLock::Locked {
+                        min: 300,
+                        max: 2900,
+                    }),
+                ),
+            ] {
+                assert!(run(&world, 1, &format!("{args}{json}")).1);
+                assert_eq!(world.record(0), expected, "{args}{json}");
+            }
+        }
+    }
+
+    #[test]
+    fn is_gone_after_a_failed_setter() {
+        for (call, args) in [("lock_gpu_clocks", APPLY), ("unlock_gpu_clocks", "reset")] {
+            let mut world = World::default();
+            assert!(run(&world, 1, "-c 200,2800").1);
+            assert_eq!(world.record(0), LOCKED);
+            world.fail = vec![(0, call, NvmlError::InvalidArgument)];
+            assert!(!run(&world, 1, args).1);
+            assert_eq!(world.record(0), None, "{args}");
+            assert_eq!(fs::read_dir(world.records_dir()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn is_about_the_clocks_and_not_the_settings_after_them() {
+        for (args, expected) in [(APPLY, LOCKED), ("reset", UNLOCKED)] {
+            let world = fail(&[(0, "set_gpu_offset", NvmlError::InvalidArgument)]);
+            assert!(!run(&world, 1, args).1);
+            assert_eq!(world.record(0), expected);
+        }
+    }
+
+    #[test]
+    fn is_left_alone_without_a_clock_write() {
+        const OTHERS: [&str; 3] = ["-o 1 -m 2 -p 100", "-c 1,2 --dry-run", "reset --dry-run"];
+        let world = World::default();
+        for args in OTHERS {
+            assert!(run(&world, 1, args).1);
+            assert!(!world.records_dir().exists(), "{args}");
+        }
+        assert!(run(&world, 1, "-c 200,2800").1);
+        let file = || {
+            let mut entries = fs::read_dir(world.records_dir()).unwrap();
+            let entry = entries.next().unwrap().unwrap();
+            assert!(entries.next().is_none());
+            use std::os::unix::fs::MetadataExt;
+            (entry.file_name(), entry.metadata().unwrap().ino())
+        };
+        let before = file();
+        for args in OTHERS {
+            assert!(run(&world, 1, args).1);
+            assert_eq!(file(), before, "{args}");
+            assert_eq!(world.record(0), LOCKED, "{args}");
+        }
+    }
+
+    #[test]
+    fn is_kept_for_each_gpu() {
+        let world = World::default();
+        assert!(run(&world, 2, "-d all -c 200,2800").1);
+        assert!(run(&world, 1, "reset").1);
+        assert_eq!([world.record(0), world.record(1)], [UNLOCKED, LOCKED]);
+    }
+
+    // A child process, so that its stderr can be one that fails.
+    #[test]
+    fn unwritable_warning_does_not_stop_a_reset() {
+        const CHILD: &str = "NVOC_RECORD_FULL_CHILD";
+        const TEST: &str = "tests::clock_record::unwritable_warning_does_not_stop_a_reset";
+        if std::env::var_os(CHILD).is_some() {
+            let world = World::default();
+            fs::write(world.records_dir(), "").unwrap();
+            let (log, document, ok) = run_json(&world, 1, "reset");
+            assert!(ok);
+            assert_eq!(log, locked(&RESET_CALLS));
+            assert_eq!(
+                document["gpus"][0]["results"],
+                json!(reset_results(["applied"; 5]))
+            );
+            println!("NVOC_TEST_RESET_FINISHED");
+            return;
+        }
+        let full = fs::OpenOptions::new().write(true).open("/dev/full");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .stderr(full.unwrap())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("NVOC_TEST_RESET_FINISHED"),
+            "{stdout}"
+        );
+    }
+
+    // A child process, so that the real stderr can be compared.
+    #[test]
+    fn problem_warns_once_and_changes_nothing_else() {
+        const CHILD: &str = "NVOC_RECORD_CHILD";
+        const TEST: &str = "tests::clock_record::problem_warns_once_and_changes_nothing_else";
+        if let Ok(child) = std::env::var(CHILD) {
+            let (problem, args) = child.split_once(' ').unwrap();
+            let world = World::default();
+            match problem {
+                "directory" => fs::write(world.records_dir(), "").unwrap(),
+                "remove" | "write" => {
+                    assert!(run(&world, 1, "-c 200,2800").1);
+                    let entry = fs::read_dir(world.records_dir()).unwrap().next().unwrap();
+                    let path = entry.unwrap().path();
+                    if problem == "remove" {
+                        fs::remove_file(&path).unwrap();
+                        fs::create_dir(&path).unwrap();
+                    } else {
+                        fs::create_dir(path.with_extension("clocks.partial")).unwrap();
+                    }
+                }
+                _ => unreachable!(),
+            }
+            assert!(run_on(&world, 1, args, &Line::print).is_ok());
+            assert_eq!(world.record(0), None);
+            return;
+        }
+        let end = "info may show an old clock lock or none\n";
+        for (problem, error) in [
+            ("directory", "Not a directory (os error 20)"),
+            ("remove", "Is a directory (os error 21)"),
+            ("write", "Is a directory (os error 21)"),
+        ] {
+            for args in [APPLY, "reset", "-c 200,2800 --json", "reset --json"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST, "--nocapture"])
+                    .env(CHILD, format!("{problem} {args}"))
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8(output.stdout).unwrap();
+                assert!(output.status.success(), "{problem} {args}: {stdout}");
+                assert_eq!(
+                    String::from_utf8(output.stderr).unwrap(),
+                    format!("warning[clock record]: state storage: {error}, {end}"),
+                    "{problem} {args}"
+                );
+                // The same output as without a problem.
+                let expected = RefCell::new(String::new());
+                run_on(&World::default(), 1, args, &|line| match line {
+                    Line::Out(text) => *expected.borrow_mut() += &format!("{text}\n"),
+                    Line::Err(text) => panic!("{text}"),
+                })
+                .unwrap_or_else(|e| panic!("{e}"));
+                assert!(stdout.contains(&expected.take()), "{args}: {stdout}");
+            }
+        }
     }
 }

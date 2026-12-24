@@ -188,6 +188,22 @@ The JSON also has the offset ranges NVML reports for `-o` and `-m`, as
 `gpu_offset_min_mhz`, `gpu_offset_max_mhz`, `mem_offset_min_mhz` and
 `mem_offset_max_mhz`. They are `null` if NVML reports no range.
 
+`gpu_clock_lock` is the clock lock (`-c` or `reset`) that nvoc last applied:
+
+```json
+"gpu_clock_lock":{"source":"last_applied","state":"locked","min_mhz":200,"max_mhz":2860}
+```
+
+- `state` is `locked`, or `unlocked` with `null` for both clocks.
+- It is a record, not a reading, because NVML cannot read locked clocks back. It
+  is out of date if another tool, or nvoc 0.4.0 or older, changed the clocks, or
+  if the driver was reloaded.
+- It is `null` if nvoc has not set the clocks since boot, and on builds other
+  than Linux x86_64. It is also `null` if the last `-c` or reset of the clocks
+  failed, unless nvoc warned about the record: then the old one may remain.
+- The records are in `/run/nvoc-public`. If one cannot be written, nvoc prints a
+  warning on stderr, also with `--json`. The result and exit code stay the same.
+
 ### Experimental XBAR and SYS offsets
 
 > **Warning:** XBAR and SYS use an undocumented NVIDIA interface. A driver
@@ -229,7 +245,7 @@ nvoc list --json
 ```
 $ nvoc capabilities
 version: 0.4.0
-features: apply.json, experimental.offsets, info.offset_ranges, reset.json
+features: apply.json, experimental.offsets, info.gpu_clock_lock, info.offset_ranges, reset.json
 ```
 
 ```bash

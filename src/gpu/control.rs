@@ -2,6 +2,7 @@
 //!
 //! Tests implement `Gpu` themselves, so they never reach the NVML setters or the real lock.
 
+use crate::gpu::clock_lock::{recorded, ClockLock};
 use crate::gpu::domain::{self, PowerInfo};
 use crate::gpu::outcome::Setting;
 use crate::gpu::power::apply_power_limit;
@@ -15,6 +16,13 @@ pub trait Gpu: Copy {
     fn uuid(self) -> Result<String>;
     /// Run `operation` while no other nvoc can write to this GPU.
     fn locked<R>(self, operation: impl FnOnce() -> R) -> std::result::Result<R, AppError>;
+
+    /// Where the clock lock nvoc last applied is recorded, opened for writing.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn clock_record(
+        self,
+        uuid: &str,
+    ) -> std::result::Result<crate::rm::ClockRecord, crate::rm::StateError>;
 
     fn power_info(self) -> Result<PowerInfo>;
     fn lock_gpu_clocks(self, min: u32, max: u32) -> Result<()>;
@@ -50,6 +58,14 @@ impl Gpu for NvmlDevice {
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         Ok(operation())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn clock_record(
+        self,
+        uuid: &str,
+    ) -> std::result::Result<crate::rm::ClockRecord, crate::rm::StateError> {
+        crate::rm::ClockRecord::open(uuid)
     }
 
     fn power_info(self) -> Result<PowerInfo> {
@@ -93,8 +109,15 @@ pub fn write<D: Gpu>(device: D, setting: &mut Setting, dry_run: bool) -> Result<
             *watts = Some(apply_power_limit(device, *percent, dry_run)?);
         }
         _ if dry_run => {}
-        Setting::LockGpuClocks { min, max } => device.lock_gpu_clocks(*min, *max)?,
-        Setting::UnlockGpuClocks => device.unlock_gpu_clocks()?,
+        Setting::LockGpuClocks { min, max } => {
+            let (min, max) = (*min, *max);
+            recorded(device, ClockLock::Locked { min, max }, || {
+                device.lock_gpu_clocks(min, max)
+            })?
+        }
+        Setting::UnlockGpuClocks => {
+            recorded(device, ClockLock::Unlocked, || device.unlock_gpu_clocks())?
+        }
         Setting::UnlockMemClocks => device.unlock_mem_clocks()?,
         Setting::GpuOffset(mhz) => device.set_gpu_offset(*mhz)?,
         Setting::MemOffset(mhz) => device.set_mem_offset(*mhz)?,

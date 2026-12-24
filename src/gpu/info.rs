@@ -1,5 +1,6 @@
 //! GPU information display
 
+use crate::gpu::clock_lock::{self, ClockLock};
 use crate::gpu::domain::{get_power_info, get_power_usage_watts};
 use crate::json;
 use crate::nvml::{
@@ -15,6 +16,8 @@ pub struct GpuInfoSnapshot {
     pub name: String,
     pub uuid: String,
     pub gpu_clock_mhz: Option<u32>,
+    /// What nvoc last applied, not a reading. Only in JSON.
+    pub gpu_clock_lock: Option<ClockLock>,
     pub gpu_offset_mhz: Option<i32>,
     pub gpu_offset_range_mhz: Option<(i32, i32)>,
     pub mem_clock_mhz: Option<u32>,
@@ -81,6 +84,7 @@ pub fn collect_info(
 pub fn collect_gpu_info(device: NvmlDevice, index: u32) -> Result<GpuInfoSnapshot> {
     let name = device_get_name(device)?;
     let uuid = device_get_uuid(device).unwrap_or_default();
+    let gpu_clock_lock = clock_lock::last_applied(&uuid);
     let power = get_power_info(device).ok();
 
     let mut snap = GpuInfoSnapshot {
@@ -88,6 +92,7 @@ pub fn collect_gpu_info(device: NvmlDevice, index: u32) -> Result<GpuInfoSnapsho
         name,
         uuid,
         gpu_clock_mhz: device_get_clock_info(device, NvmlClockType::Graphics).ok(),
+        gpu_clock_lock,
         gpu_offset_mhz: None,
         gpu_offset_range_mhz: None,
         mem_clock_mhz: device_get_clock_info(device, NvmlClockType::Memory).ok(),
@@ -171,6 +176,7 @@ fn render_json_fields(snap: &GpuInfoSnapshot, fields: &str) -> String {
             "\"name\":{name},",
             "\"uuid\":{uuid},",
             "\"gpu_clock_mhz\":{gc},",
+            "\"gpu_clock_lock\":{gcl},",
             "\"gpu_offset_mhz\":{go},",
             "\"gpu_offset_min_mhz\":{gomin},",
             "\"gpu_offset_max_mhz\":{gomax},",
@@ -191,6 +197,7 @@ fn render_json_fields(snap: &GpuInfoSnapshot, fields: &str) -> String {
         name = json::quoted(&snap.name),
         uuid = json::quoted(&snap.uuid),
         gc = json::opt_num(snap.gpu_clock_mhz),
+        gcl = json::opt_num(snap.gpu_clock_lock.map(ClockLock::render_json)),
         go = json::opt_num(snap.gpu_offset_mhz),
         gomin = json::opt_num(snap.gpu_offset_range_mhz.map(|r| r.0)),
         gomax = json::opt_num(snap.gpu_offset_range_mhz.map(|r| r.1)),
@@ -256,6 +263,10 @@ mod tests {
             name: format!("NVIDIA GeForce RTX 5090 #{index}"),
             uuid: format!("GPU-abc-{index}"),
             gpu_clock_mhz: Some(1080),
+            gpu_clock_lock: Some(ClockLock::Locked {
+                min: 200,
+                max: 2860,
+            }),
             gpu_offset_mhz: Some(856),
             gpu_offset_range_mhz: Some((-1000, 1000)),
             mem_clock_mhz: Some(810),
@@ -281,6 +292,7 @@ mod tests {
             name: "GPU".into(),
             uuid: "GPU-x".into(),
             gpu_clock_mhz: None,
+            gpu_clock_lock: None,
             gpu_offset_mhz: None,
             gpu_offset_range_mhz: None,
             mem_clock_mhz: None,
@@ -443,6 +455,7 @@ mod tests {
             "\"name\"",
             "\"uuid\"",
             "\"gpu_clock_mhz\"",
+            "\"gpu_clock_lock\"",
             "\"gpu_offset_mhz\"",
             "\"gpu_offset_min_mhz\"",
             "\"gpu_offset_max_mhz\"",
@@ -459,6 +472,30 @@ mod tests {
             "\"power_max_w\"",
         ] {
             assert!(s.contains(key), "missing {key} in {s}");
+        }
+    }
+
+    #[test]
+    fn gpu_clock_lock_is_an_object_or_null() {
+        let mut snap = empty_snapshot(0);
+        for (clocks, expected) in [
+            (
+                Some(ClockLock::Locked {
+                    min: 200,
+                    max: 2860,
+                }),
+                json!({"source": "last_applied", "state": "locked", "min_mhz": 200, "max_mhz": 2860}),
+            ),
+            (
+                Some(ClockLock::Unlocked),
+                json!({"source": "last_applied", "state": "unlocked", "min_mhz": null, "max_mhz": null}),
+            ),
+            (None, json!(null)),
+        ] {
+            snap.gpu_clock_lock = clocks;
+            let doc: serde_json::Value =
+                serde_json::from_str(&render_json_with_advanced(&snap, None)).unwrap();
+            assert_eq!(doc.get("gpu_clock_lock"), Some(&expected));
         }
     }
 
