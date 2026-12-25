@@ -131,9 +131,10 @@ an `-o` lower than the card's current offset, the core offset goes first. After 
 failure the rest is skipped. A reset clears the core offset before it unlocks the
 clocks, and tries every setting even if one fails.
 
-With `--experimental`, an apply writes XBAR and SYS last, but if `-c` comes with a
-lower frequency offset for one of them, that one is written and verified before
-everything else. A reset clears them first. `--dry-run` shows the order.
+With `--experimental`, an apply writes XBAR and SYS last. But with `-c`, each of
+their values that moves to the safe side, a lower frequency offset or a higher
+voltage offset, is written and verified before everything else. A reset clears
+them first. `--dry-run` shows the order.
 
 Power limits are percentages of the GPU's default power limit. `nvoc` does not enforce a fixed percentage range; the card's NVML min/max power limits decide the effective watts.
 

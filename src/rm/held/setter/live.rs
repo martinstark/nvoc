@@ -219,7 +219,7 @@ impl Card for crate::rm::Selected<'_> {
 /// Only this process's fresh control image is eligible. A reset is simply
 /// another absolute request with a zero offset, never a saved-group replay.
 /// `legacy` runs before the write. It gets the settings that the write will change, and
-/// whether that lowers a frequency.
+/// whether that moves one to the safe side.
 pub(crate) fn set_offset(
     mut selected: crate::rm::Selected<'_>,
     lock: &crate::rm::lock::LockedGpu<'_>,
@@ -275,7 +275,7 @@ pub(super) fn change<T: Transport, E: Environment>(
         if let Some(mw) = power_mw {
             tuning.1[0] = mw;
         }
-        legacy(&plan.pending, plan.lowered.is_some())?;
+        legacy(&plan.pending, plan.safer.is_some())?;
         if selected.tuning()? != tuning {
             return Err(
                 "unexpected NVML offset or power readback, skipping experimental offsets".into(),
