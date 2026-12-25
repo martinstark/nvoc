@@ -316,7 +316,7 @@ impl Config {
                     .arg(experimental_arg())
                     .arg(devices_arg())
                     .arg(dry_run_arg())
-                    .arg(json_arg().conflicts_with("experimental")),
+                    .arg(json_arg()),
             )
             .subcommand(
                 Command::new("info")
@@ -400,7 +400,7 @@ impl Config {
             )
             .arg(devices_arg())
             .arg(dry_run_arg())
-            .arg(json_arg().conflicts_with("experimental"))
+            .arg(json_arg())
             .try_get_matches_from(args)?;
 
         match matches.subcommand() {
@@ -663,7 +663,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_and_reset_support_json_except_with_experimental() {
+    fn apply_and_reset_support_json() {
         for (args, expected) in [
             ("-o 100", None),
             ("-o 100 --json", Some(false)),
@@ -671,6 +671,10 @@ mod tests {
             ("reset --dry-run", None),
             ("reset --json", Some(false)),
             ("reset --json -d 0 --dry-run", Some(true)),
+            ("--experimental -x 100 --json", Some(false)),
+            ("--experimental -x 100 -o 5 --dry-run --json", Some(true)),
+            ("reset --experimental --json", Some(false)),
+            ("reset --experimental --dry-run --json", Some(true)),
         ] {
             let op = Config::try_from_iter(["nvoc"].into_iter().chain(args.split(' ')))
                 .unwrap()
@@ -682,10 +686,8 @@ mod tests {
             "--json",
             "--json --dry-run",
             "--json reset",
-            "--experimental -x 100 --json",
-            "--experimental -x 100 -o 5 --dry-run --json",
-            "reset --experimental --json",
-            "reset --experimental --dry-run --json",
+            "--experimental --json",
+            "-x 100 --json",
         ] {
             let error =
                 Config::try_from_iter(["nvoc"].into_iter().chain(args.split(' '))).expect_err(args);

@@ -21,14 +21,19 @@ pub mod experimental {
     pub fn preview(
         _: &crate::cli::Devices,
         _: &crate::cli::OverclockParams,
+        _: Option<&mut Vec<super::outcome::GpuResult>>,
     ) -> Result<(), crate::AppError> {
-        Err(crate::AppError::msg(
-            "xbar",
-            "XBAR/SYS preview requires Linux x86_64".into(),
-        ))
+        Err(
+            crate::AppError::msg("xbar", "XBAR/SYS preview requires Linux x86_64".into())
+                .or_kind(crate::ErrorKind::Unsupported),
+        )
     }
 }
 pub mod info;
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
 pub mod outcome;
 pub mod overclock;
 pub mod power;

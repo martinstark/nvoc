@@ -128,6 +128,7 @@ pub fn write<D: Gpu>(device: D, setting: &mut Setting, dry_run: bool) -> Result<
         Setting::GpuOffset(mhz) => device.set_gpu_offset(*mhz)?,
         Setting::MemOffset(mhz) => device.set_mem_offset(*mhz)?,
         Setting::DefaultPowerLimit { watts } => *watts = Some(device.reset_power_limit()?),
+        Setting::Domain(..) => unreachable!("written as a group"),
     }
     Ok(())
 }

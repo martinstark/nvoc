@@ -179,16 +179,20 @@ fn writer_lock_covers_both_reset_steps_and_releases_on_error() {
     let competitor = Store::for_test(&temp.0).unwrap();
     let result = writer
         .with_lock(UUID, |_| {
-            crate::gpu::experimental::reset_both(
+            use crate::gpu::experimental::{reset_one, Sink};
+            reset_one(
                 0,
-                || {
+                false,
+                &mut Sink::Text(&|_| {}),
+                |_| {
                     assert!(matches!(competitor.lock(UUID), Err(StateError::Busy)));
-                    Err("incompatible XBAR layout".to_string())
+                    Err("incompatible XBAR layout".to_string().into())
                 },
-                || {
+                |_| {
                     assert!(matches!(competitor.lock(UUID), Err(StateError::Busy)));
                     Ok(())
                 },
+                |()| unreachable!(),
             )
         })
         .unwrap();
