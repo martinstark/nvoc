@@ -93,7 +93,9 @@ Loaded clocks, stability and physical voltages remain unverified.
 
 `nvoc info --json` includes `xbar_offset_mhz`, `sys_offset_mhz`,
 `xbar_msvdd_offset_mv` and `sys_msvdd_offset_mv`. Unavailable values are
-`null`. These fields describe configured requests.
+`null`. These fields describe configured requests. The driver ranges for the
+two frequency offsets are in `xbar_offset_min_mhz`, `xbar_offset_max_mhz`,
+`sys_offset_min_mhz` and `sys_offset_max_mhz`.
 
 `info --experimental` checks the live clock layout before measuring XBAR
 and SYS. It accepts compatible driver updates without a version allowlist.

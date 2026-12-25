@@ -9,7 +9,7 @@ use super::{
     device::{DeviceIdentity, Instances, MappedDevice},
     error::RmError,
 };
-use crate::gpu::domain::Offsets;
+use crate::gpu::domain::{Configured, Offsets};
 use crate::nvml::{self, NvmlDevice};
 
 const GET_INFO: u32 = 0x2080_9019;
@@ -133,16 +133,22 @@ fn classify_live(
 }
 
 /// Ordinary info uses one group, without measurements or an observer.
-pub(crate) fn configured_offsets(device: NvmlDevice) -> Option<[Option<Offsets>; 2]> {
+pub(crate) fn configured_offsets(device: NvmlDevice) -> Option<[Option<Configured>; 2]> {
     let mapped = MappedDevice::open(device).ok()?;
     let result = read_offsets(&mapped);
     mapped.client.close().ok()?;
     result
 }
 
-fn read_offsets<T: Transport>(device: &MappedDevice<T>) -> Option<[Option<Offsets>; 2]> {
+fn read_offsets<T: Transport>(device: &MappedDevice<T>) -> Option<[Option<Configured>; 2]> {
     let snapshot = inspect_group(device, false).ok()?;
-    Some([1, 2].map(|id| snapshot.domains.iter().find(|d| d.id == Some(id))?.offsets))
+    Some([1, 2].map(|id| {
+        let domain = snapshot.domains.iter().find(|d| d.id == Some(id))?;
+        Some(Configured {
+            offsets: domain.offsets?,
+            range_mhz: domain.offset_range_mhz,
+        })
+    }))
 }
 
 fn inspect_group<T: Transport>(

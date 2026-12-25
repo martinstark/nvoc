@@ -12,6 +12,8 @@ const FEATURES: &[&str] = &[
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     "experimental.offsets",
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    "info.experimental_ranges",
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     "info.gpu_clock_lock",
     "info.offset_ranges",
     "reset.json",
@@ -61,7 +63,11 @@ mod tests {
 
     #[test]
     fn features_listed_only_on_linux_x86_64() {
-        for feature in ["experimental.offsets", "info.gpu_clock_lock"] {
+        for feature in [
+            "experimental.offsets",
+            "info.experimental_ranges",
+            "info.gpu_clock_lock",
+        ] {
             assert_eq!(
                 FEATURES.contains(&feature),
                 cfg!(all(target_os = "linux", target_arch = "x86_64")),

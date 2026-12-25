@@ -1,7 +1,7 @@
 //! GPU information display
 
 use crate::gpu::clock_lock::{self, ClockLock};
-use crate::gpu::domain::{get_power_info, get_power_usage_watts};
+use crate::gpu::domain::{get_power_info, get_power_usage_watts, Configured};
 use crate::json;
 use crate::nvml::{
     device_get_clock_info, device_get_clock_offsets, device_get_name, device_get_temperature,
@@ -24,7 +24,9 @@ pub struct GpuInfoSnapshot {
     pub mem_offset_mhz: Option<i32>,
     pub mem_offset_range_mhz: Option<(i32, i32)>,
     pub xbar_offset_mhz: Option<f64>,
+    pub xbar_offset_range_mhz: Option<(i32, i32)>,
     pub sys_offset_mhz: Option<f64>,
+    pub sys_offset_range_mhz: Option<(i32, i32)>,
     pub xbar_msvdd_offset_mv: Option<f64>,
     pub sys_msvdd_offset_mv: Option<f64>,
     pub temp_c: Option<u32>,
@@ -44,6 +46,17 @@ impl GpuInfoSnapshot {
         self.gpu_offset_range_mhz = gpu.and_then(offset_range);
         self.mem_offset_mhz = mem.map(|o| o.clockOffsetMHz);
         self.mem_offset_range_mhz = mem.and_then(offset_range);
+    }
+
+    fn set_domains(&mut self, [xbar, sys]: [Option<Configured>; 2]) {
+        let mhz = |v: Configured| f64::from(v.offsets.frequency_khz) / 1000.0;
+        let mv = |v: Configured| Some(f64::from(v.offsets.msvdd_request_uv?) / 1000.0);
+        self.xbar_offset_mhz = xbar.map(mhz);
+        self.xbar_offset_range_mhz = xbar.and_then(|v| v.range_mhz);
+        self.sys_offset_mhz = sys.map(mhz);
+        self.sys_offset_range_mhz = sys.and_then(|v| v.range_mhz);
+        self.xbar_msvdd_offset_mv = xbar.and_then(mv);
+        self.sys_msvdd_offset_mv = sys.and_then(mv);
     }
 }
 
@@ -66,15 +79,8 @@ pub fn collect_info(
         .and_then(super::advanced::AdvancedInfo::configured_offsets);
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let values = values.or_else(|| crate::rm::configured_offsets(device));
-    if let Some([xbar, sys]) = values {
-        snap.xbar_offset_mhz = xbar.map(|v| f64::from(v.frequency_khz) / 1000.0);
-        snap.sys_offset_mhz = sys.map(|v| f64::from(v.frequency_khz) / 1000.0);
-        snap.xbar_msvdd_offset_mv = xbar
-            .and_then(|v| v.msvdd_request_uv)
-            .map(|uv| f64::from(uv) / 1000.0);
-        snap.sys_msvdd_offset_mv = sys
-            .and_then(|v| v.msvdd_request_uv)
-            .map(|uv| f64::from(uv) / 1000.0);
+    if let Some(values) = values {
+        snap.set_domains(values);
     }
     Ok((snap, extra))
 }
@@ -99,7 +105,9 @@ pub fn collect_gpu_info(device: NvmlDevice, index: u32) -> Result<GpuInfoSnapsho
         mem_offset_mhz: None,
         mem_offset_range_mhz: None,
         xbar_offset_mhz: None,
+        xbar_offset_range_mhz: None,
         sys_offset_mhz: None,
+        sys_offset_range_mhz: None,
         xbar_msvdd_offset_mv: None,
         sys_msvdd_offset_mv: None,
         temp_c: device_get_temperature(device).ok(),
@@ -155,9 +163,17 @@ pub fn render_json_with_advanced(
     advanced: Option<&crate::gpu::advanced::AdvancedInfo>,
 ) -> String {
     let mut fields = format!(
-        r#","xbar_offset_mhz":{},"sys_offset_mhz":{},"xbar_msvdd_offset_mv":{},"sys_msvdd_offset_mv":{}"#,
+        concat!(
+            r#","xbar_offset_mhz":{},"xbar_offset_min_mhz":{},"xbar_offset_max_mhz":{}"#,
+            r#","sys_offset_mhz":{},"sys_offset_min_mhz":{},"sys_offset_max_mhz":{}"#,
+            r#","xbar_msvdd_offset_mv":{},"sys_msvdd_offset_mv":{}"#
+        ),
         json::opt_num(snap.xbar_offset_mhz),
+        json::opt_num(snap.xbar_offset_range_mhz.map(|r| r.0)),
+        json::opt_num(snap.xbar_offset_range_mhz.map(|r| r.1)),
         json::opt_num(snap.sys_offset_mhz),
+        json::opt_num(snap.sys_offset_range_mhz.map(|r| r.0)),
+        json::opt_num(snap.sys_offset_range_mhz.map(|r| r.1)),
         json::opt_num(snap.xbar_msvdd_offset_mv),
         json::opt_num(snap.sys_msvdd_offset_mv)
     );
@@ -229,6 +245,7 @@ pub fn render_json_error(index: u32, name: &str, message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::domain::Offsets;
     use crate::nvml::{NvmlError, NvmlPerfState};
     use serde_json::json;
 
@@ -242,7 +259,11 @@ mod tests {
             assert!(info.get("advanced").is_none());
             assert_eq!(info.get("xbar_offset_mhz").unwrap().as_f64(), offset);
             for (key, value) in [
+                ("xbar_offset_min_mhz", -1000.0),
+                ("xbar_offset_max_mhz", 1000.0),
                 ("sys_offset_mhz", -1.25),
+                ("sys_offset_min_mhz", -900.0),
+                ("sys_offset_max_mhz", 950.0),
                 ("xbar_msvdd_offset_mv", 0.125),
                 ("sys_msvdd_offset_mv", -2.5),
             ] {
@@ -273,7 +294,9 @@ mod tests {
             mem_offset_mhz: Some(2000),
             mem_offset_range_mhz: Some((-2000, 6000)),
             xbar_offset_mhz: Some(100.0),
+            xbar_offset_range_mhz: Some((-1000, 1000)),
             sys_offset_mhz: Some(-1.25),
+            sys_offset_range_mhz: Some((-900, 950)),
             xbar_msvdd_offset_mv: Some(0.125),
             sys_msvdd_offset_mv: Some(-2.5),
             temp_c: Some(51),
@@ -299,7 +322,9 @@ mod tests {
             mem_offset_mhz: None,
             mem_offset_range_mhz: None,
             xbar_offset_mhz: None,
+            xbar_offset_range_mhz: None,
             sys_offset_mhz: None,
+            sys_offset_range_mhz: None,
             xbar_msvdd_offset_mv: None,
             sys_msvdd_offset_mv: None,
             temp_c: None,
@@ -309,6 +334,52 @@ mod tests {
             power_min_w: None,
             power_default_w: None,
             power_max_w: None,
+        }
+    }
+
+    #[test]
+    fn domains_reach_their_own_keys() {
+        let domain = |khz, uv, range_mhz| {
+            Some(Configured {
+                offsets: Offsets {
+                    frequency_khz: khz,
+                    msvdd_request_uv: uv,
+                },
+                range_mhz,
+            })
+        };
+        let xbar = domain(100_000, Some(5000), Some((-1000, 1000)));
+        let sys = domain(-1250, None, Some((0, 0)));
+        for (domains, expected) in [
+            (
+                [xbar, sys],
+                json!([100.0, -1000, 1000, 5.0, -1.25, 0, 0, null]),
+            ),
+            (
+                [None, xbar],
+                json!([null, null, null, null, 100.0, -1000, 1000, 5.0]),
+            ),
+        ] {
+            let mut snap = empty_snapshot(0);
+            snap.set_domains(domains);
+            let doc = render_json_with_advanced(&snap, None);
+            let doc: serde_json::Value = serde_json::from_str(&doc).unwrap();
+            let fields: Vec<_> = ["xbar", "sys"]
+                .iter()
+                .flat_map(|name| {
+                    [
+                        "offset_mhz",
+                        "offset_min_mhz",
+                        "offset_max_mhz",
+                        "msvdd_offset_mv",
+                    ]
+                    .map(|field| doc.get(format!("{name}_{field}")).unwrap().clone())
+                })
+                .collect();
+            // Compares 100 and 100.0 as equal.
+            for (field, expected) in fields.iter().zip(expected.as_array().unwrap()) {
+                assert_eq!(field.as_f64(), expected.as_f64(), "{doc}");
+            }
         }
     }
 
