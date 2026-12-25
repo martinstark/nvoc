@@ -14,6 +14,14 @@ pub(crate) struct Offsets {
     pub msvdd_request_uv: Option<i32>,
 }
 
+/// What `info` shows of the XBAR or SYS domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Configured {
+    pub offsets: Offsets,
+    /// The frequency offsets a write accepts, from the same query.
+    pub range_mhz: Option<(i32, i32)>,
+}
+
 /// Power information for a GPU device
 #[derive(Debug, Clone)]
 pub struct PowerInfo {

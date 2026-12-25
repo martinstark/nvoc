@@ -291,6 +291,7 @@ fn ordinary_offset_info_only_reads_configuration() {
         {
             let mut state = fake.0.borrow_mut();
             put_u32(&mut state.control, 0x3c + 5 * 0x40 + 12, (-1250i32) as u32);
+            put_u32(&mut state.info, 0x30 + 31 * 0x180 + 0x28, 125);
             if !valid {
                 state.control[4] ^= 1;
             }
@@ -298,13 +299,19 @@ fn ordinary_offset_info_only_reads_configuration() {
         assert_eq!(
             read_offsets(&device),
             valid.then_some([
-                Some(Offsets {
-                    frequency_khz: -1250,
-                    msvdd_request_uv: Some(20123)
+                Some(Configured {
+                    offsets: Offsets {
+                        frequency_khz: -1250,
+                        msvdd_request_uv: Some(20123)
+                    },
+                    range_mhz: Some((-1000, 1000)),
                 }),
-                Some(Offsets {
-                    frequency_khz: 100000,
-                    msvdd_request_uv: Some(-5000)
+                Some(Configured {
+                    offsets: Offsets {
+                        frequency_khz: 100000,
+                        msvdd_request_uv: Some(-5000)
+                    },
+                    range_mhz: Some((-1000, 125)),
                 })
             ])
         );
@@ -373,6 +380,9 @@ fn sys_uses_its_own_range_and_sparse_slot() {
     };
     let plan = obs.plan(request(Some(125)), Default::default()).unwrap();
     assert_eq!(read_u32(&plan.image, at), 125000);
+    // Info shows the same limit.
+    let [_, sys] = read_offsets(&device).unwrap();
+    assert_eq!(sys.unwrap().range_mhz, Some((-1000, 125)));
     assert_eq!(read_u32(&plan.image, at + 8) as i32, -5000);
     assert!(obs.plan(request(Some(126)), Default::default()).is_err());
     put_u32(&mut fake.0.borrow_mut().control, at, 125001);
@@ -419,7 +429,10 @@ fn info_and_advanced_select_the_same_rail_by_pci_id() {
                 msvdd_request_uv: expected[i],
             })
         });
-        assert_eq!(read_offsets(&device), Some(offsets));
+        assert_eq!(
+            read_offsets(&device).unwrap().map(|d| Some(d?.offsets)),
+            offsets
+        );
         let advanced = inspect_live(&device).unwrap();
         assert_eq!(
             advanced
