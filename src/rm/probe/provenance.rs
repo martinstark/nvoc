@@ -1,5 +1,6 @@
 //! Backing-object identity and loaded-note evidence, not live-memory attestation.
 mod clock_abi;
+pub(super) mod curve_abi;
 
 mod backing;
 use backing::ObjectMaps;
@@ -209,6 +210,34 @@ fn loaded_id(elf: &elf::Elf, tag: &FileTag, mappings: &ObjectMaps, bias: u64) ->
 }
 
 mod installed;
+
+/// Retain a trusted-looking shared object without loading it.
+fn open_object(path: &Path) -> Result<(File, FileTag, elf::Elf)> {
+    if !path.is_absolute() || path.as_os_str().as_bytes().len() > 4096 {
+        return Err(Error::Refused("explicit absolute library file required"));
+    }
+    let path_handle = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let tag = FileTag::read(&path_handle.metadata()?)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(format!("/proc/self/fd/{}", path_handle.as_raw_fd()))?;
+    if FileTag::read(&file.metadata()?)? != tag {
+        return Err(Error::Refused("library backing file changed while opening"));
+    }
+    let elf = elf::Elf::read(&file, tag.bytes)?;
+    if elf.kind != 3 {
+        return Err(Error::Refused("expected an ELF shared object"));
+    }
+    if FileTag::read(&file.metadata()?)? != tag {
+        return Err(Error::Refused("library changed while reading ELF headers"));
+    }
+    Ok((file, tag, elf))
+}
+
 impl VerifiedLibrary {
     /// # Safety
     /// The check must establish trust in the retained object before dlopen.
@@ -218,28 +247,7 @@ impl VerifiedLibrary {
         names: &[&'static str],
         check: impl FnOnce(&FileTag) -> Result<()>,
     ) -> Result<Self> {
-        if !path.is_absolute() || path.as_os_str().as_bytes().len() > 4096 {
-            return Err(Error::Refused("explicit absolute library file required"));
-        }
-        let path_handle = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)?;
-        let tag = FileTag::read(&path_handle.metadata()?)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(format!("/proc/self/fd/{}", path_handle.as_raw_fd()))?;
-        if FileTag::read(&file.metadata()?)? != tag {
-            return Err(Error::Refused("library backing file changed while opening"));
-        }
-        let elf = elf::Elf::read(&file, tag.bytes)?;
-        if elf.kind != 3 {
-            return Err(Error::Refused("expected an ELF shared object"));
-        }
-        if FileTag::read(&file.metadata()?)? != tag {
-            return Err(Error::Refused("library changed while reading ELF headers"));
-        }
+        let (file, tag, elf) = open_object(path)?;
         check(&tag)?;
         let mut image = Self {
             library: None,

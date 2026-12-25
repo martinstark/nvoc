@@ -8,6 +8,9 @@ use crate::nvml::Result as NvmlResult;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod curve;
+
 fn uuid(id: u32) -> String {
     format!("GPU-00000000-0000-0000-0000-{id:012}")
 }
@@ -120,6 +123,14 @@ impl Gpu for Fake<'_> {
         self.world.offset_reads.borrow_mut().push(self.is_locked());
         self.check("gpu_offset")?;
         Ok(self.world.offset)
+    }
+    /// Tests with a curve are in `curve`.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn curve(self) -> Result<rm::Reading, rm::RmError> {
+        Err(rm::RmError::ControlFailed {
+            command: 0x2080_902c,
+            status: 0x56,
+        })
     }
     fn lock_gpu_clocks(self, min: u32, max: u32) -> NvmlResult<()> {
         self.check_no_record();
@@ -1030,6 +1041,7 @@ mod experimental {
     use crate::gpu::experimental::{
         apply_one, each, preview_with, reset_each, reset_one, with_cleanup, Card, RunOrdinary,
     };
+    use crate::gpu::guard::Curve;
     use crate::gpu::outcome::{Domain, Setting};
     use crate::rm::{preview::Preview, GroupError, Installed, Request, Written};
     use std::cell::Cell;
@@ -1194,6 +1206,10 @@ mod experimental {
                 return Err(NvmlError::GpuIsLost);
             }
             self.device.validate().map(|()| self.device)
+        }
+
+        fn curve(&self, always: bool) -> Curve {
+            Curve::of(self.device, always)
         }
 
         fn safer(&self, request: Request) -> Result<Option<Request>, GroupError> {
@@ -1970,7 +1986,10 @@ mod experimental {
                                 _ => Ok((targets.clone(), ())),
                             }
                         },
-                        |report| gpu::reset::reset_gpu_settings(dev, false, report),
+                        |report| {
+                            let clear = || panic!("no curve");
+                            gpu::reset::reset_with_curve(dev, false, clear, report)
+                        },
                         |()| match check {
                             Ok(()) => Ok(vec!["xbar offset: +0MHz".into()]),
                             Err(e) => Err(e.into()),
@@ -2131,8 +2150,19 @@ mod experimental {
                     safer: safer(request, now),
                 })
             };
+            let curve = |device: rm::Selected<'_>, always| {
+                Curve::new(
+                    Fake {
+                        id: 0,
+                        world: &world,
+                    }
+                    .curve(),
+                    always,
+                    || device.graphics_offset(),
+                )
+            };
             result = Some(finish(&world, params.json, |json, emit| {
-                preview_with(owner, &config.devices, params, json, emit, plan)
+                preview_with(owner, &config.devices, params, json, emit, curve, plan)
             }));
         });
         result.unwrap()

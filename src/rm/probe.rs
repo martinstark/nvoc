@@ -4,6 +4,11 @@ mod provenance;
 
 use std::io;
 
+/// Check that the installed NVIDIA library contains the curve SET this code would send.
+pub(crate) fn curve_abi(driver: &str) -> std::result::Result<(), String> {
+    provenance::curve_abi::check(driver).map_err(|e| e.to_string())
+}
+
 type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]

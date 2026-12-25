@@ -197,6 +197,12 @@ impl Selected<'_> {
         let memory = c.offset(2).ok_or("memory offset unavailable")?;
         Ok(([graphics, memory], self.power_mw()?))
     }
+    pub(crate) fn driver(&self) -> Option<String> {
+        self.collector().ok()?.driver()
+    }
+    pub(crate) fn graphics_offset(&self) -> Option<i32> {
+        self.collector().ok()?.offset(0)
+    }
     fn collector(&self) -> Result<Collector<'_>> {
         // SAFETY: the borrow prevents owner shutdown and the handle was obtained from this image.
         unsafe { Collector::from_owned(self.image, self.device) }
@@ -268,6 +274,25 @@ mod tests {
         assert_eq!(observed.pci_id, Some(0x2b85_10de));
         installed.close().unwrap();
         assert_eq!(mock.events(), "CIGSD");
+    }
+
+    #[test]
+    fn a_cleanup_failure_is_the_error_of_a_document() {
+        for ok in [true, false] {
+            let mock = Mock::new(&["-DMOCK_COUNT=2"]);
+            let image = VerifiedLibrary::installed_mock(&mock, SYMBOLS).unwrap();
+            let owner = Installed::start(image).unwrap();
+            let directory = mock.path.parent().unwrap();
+            let mut calls = 0;
+            let result = crate::gpu::experimental::visit(owner, &Devices::All, None, |_, _| {
+                calls += 1;
+                let _ = std::fs::remove_file(directory.join("libnvidia-ml.so.999.123"));
+                ok
+            });
+            let error = result.err().unwrap();
+            assert_eq!(calls, 2);
+            assert!(!error.printed && !error.text().is_empty());
+        }
     }
 
     #[test]

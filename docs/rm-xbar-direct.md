@@ -13,7 +13,8 @@ group is replayed. No background process runs.
   Dry runs report known write blockers and exit nonzero.
 - `reset --experimental` zeros supported XBAR and SYS frequency and voltage
   offsets, attempts all ordinary resets and rechecks the offsets.
-  Any failure returns a nonzero exit status.
+  Any failure returns a nonzero exit status. It also clears
+  [curve point offsets](rm-curve.md#with-other-commands).
 
 ## Compatibility
 

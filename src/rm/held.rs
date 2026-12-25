@@ -13,7 +13,7 @@ pub(super) mod setter;
 
 // NVIDIA open-gpu-kernel-modules ca2d03e, ctrl2080gpu.h / nvtypes.h.
 pub(super) const GET_RESET_STATUS: u32 = 0x2080_01ab;
-const NV_ERR_NOT_SUPPORTED: u32 = 0x56;
+pub(super) const NV_ERR_NOT_SUPPORTED: u32 = 0x56;
 
 pub(super) struct Probe {
     /// NVML packs device in the high word and vendor in the low word.
@@ -152,14 +152,22 @@ impl<T: Transport, E: Environment> Held<T, E> {
         })
     }
 
-    fn checked_snapshot(&mut self) -> Result<Snapshot, RmError> {
+    pub(super) fn checked<R>(
+        &mut self,
+        read: impl FnOnce(&MappedDevice<T>) -> Result<R, RmError>,
+    ) -> Result<R, RmError> {
         let before = self.environment.probe()?;
         self.check(&before)?;
         self.check_reset()?;
-        let snapshot = clock_domains::inspect_live(&self.device)?;
+        let value = read(&self.device)?;
         self.check_reset()?;
         let after = self.environment.probe()?;
         self.check(&after)?;
+        Ok(value)
+    }
+
+    fn checked_snapshot(&mut self) -> Result<Snapshot, RmError> {
+        let snapshot = self.checked(clock_domains::inspect_live)?;
         if self
             .info
             .as_deref()
@@ -184,23 +192,36 @@ pub(super) fn read_live<E: Environment>(environment: E) -> Result<LiveObservatio
 }
 
 pub(super) fn read_live_with<T: Transport, E: Environment>(
-    mut environment: E,
+    environment: E,
     open: impl FnOnce(DeviceIdentity) -> Result<MappedDevice<T>, RmError>,
 ) -> Result<LiveObservation, RmError> {
+    with_held(environment, open, |held| {
+        let snapshot = held.checked_snapshot()?;
+        Ok(LiveObservation {
+            driver: held.initial.driver.clone(),
+            snapshot,
+        })
+    })
+}
+
+/// Map one client for `operation` and always close it.
+pub(super) fn with_held<T: Transport, E: Environment, R>(
+    mut environment: E,
+    open: impl FnOnce(DeviceIdentity) -> Result<MappedDevice<T>, RmError>,
+    operation: impl FnOnce(&mut Held<T, E>) -> Result<R, RmError>,
+) -> Result<R, RmError> {
     let initial = environment.probe()?;
     let clock = ClockGuard::new(initial.clock)?;
     let device = open(initial.identity.clone())?;
     let mut held = Held::from_parts(device, environment, initial, clock);
-    let result = held.checked_snapshot();
-    let observation = result.map(|snapshot| LiveObservation {
-        driver: held.initial.driver.clone(),
-
-        snapshot,
-    });
-    combine(observation, held.close())
+    let result = operation(&mut held);
+    combine(result, held.close())
 }
 
-fn combine<R>(operation: Result<R, RmError>, cleanup: Result<(), RmError>) -> Result<R, RmError> {
+pub(super) fn combine<R>(
+    operation: Result<R, RmError>,
+    cleanup: Result<(), RmError>,
+) -> Result<R, RmError> {
     match (operation, cleanup) {
         (Ok(value), Ok(())) => Ok(value),
         (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),

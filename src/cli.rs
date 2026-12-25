@@ -5,6 +5,8 @@ use clap::{Arg, ArgAction, Command};
 use regex::Regex;
 use std::ffi::OsString;
 
+pub mod curve;
+
 #[derive(Debug, Clone)]
 pub enum DeviceRef {
     Index(u32),
@@ -66,6 +68,7 @@ pub enum Operation {
         json: bool,
         experimental: bool,
     },
+    Curve(curve::CurveArgs),
     Reset {
         experimental: bool,
         dry_run: bool,
@@ -96,6 +99,7 @@ impl Operation {
         match self {
             Operation::Reset { dry_run, .. } => !dry_run,
             Operation::Overclock(params) => !params.dry_run,
+            Operation::Curve(args) => args.edit.as_ref().is_some_and(|edit| !edit.dry_run),
             _ => false,
         }
     }
@@ -328,6 +332,7 @@ impl Config {
                             .help("Show XBAR/SYS ranges and measured clocks (read-only)"),
                     ),
             )
+            .subcommand(curve::command())
             .subcommand(
                 Command::new("list")
                     .about("List visible GPUs")
@@ -425,6 +430,13 @@ impl Config {
                     experimental: sub_matches.get_flag("experimental"),
                 },
             }),
+            Some(("curve", sub_matches)) => Ok(Config {
+                devices: sub_matches
+                    .get_one::<Devices>("device")
+                    .cloned()
+                    .unwrap_or_default(),
+                operation: Operation::Curve(curve::CurveArgs::from_matches(sub_matches)),
+            }),
             Some(("list", sub_matches)) => {
                 let format = if sub_matches.get_flag("uuid") {
                     ListFormat::UuidOnly
@@ -458,7 +470,7 @@ impl Config {
                     && power_limit.is_none()
                 {
                     return Err(Command::new(app::NAME)
-                        .error(clap::error::ErrorKind::MissingRequiredArgument, "No operation specified. Use a subcommand (info, list, reset, capabilities) or provide overclock options (-c, -o, -m, -p)."));
+                        .error(clap::error::ErrorKind::MissingRequiredArgument, "No operation specified. Use a subcommand (info, curve, list, reset, capabilities) or provide overclock options (-c, -o, -m, -p)."));
                 }
 
                 Ok(Config {

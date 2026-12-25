@@ -12,6 +12,31 @@ use crate::nvml::{
 pub mod advanced;
 pub mod clock_lock;
 pub mod control;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod curve;
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub mod curve {
+    use super::outcome::error_fields;
+    use crate::{cli, AppError, ErrorKind};
+
+    pub fn run(
+        _: &cli::Devices,
+        args: cli::curve::CurveArgs,
+        _: Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        let error = AppError::msg("curve", "V/F curves require Linux x86_64".into())
+            .or_kind(ErrorKind::Unsupported);
+        if args.json {
+            let head = match args.edit {
+                Some(edit) => format!("\"dry_run\":{},\"ok\":false", edit.dry_run),
+                None => "\"driver\":null".into(),
+            };
+            println!("{{{head},\"gpus\":[]{}}}", error_fields(&error));
+            return Err(AppError::printed("curve"));
+        }
+        Err(error)
+    }
+}
 
 pub mod domain;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -29,6 +54,7 @@ pub mod experimental {
         )
     }
 }
+pub mod guard;
 pub mod info;
 #[cfg_attr(
     not(all(target_os = "linux", target_arch = "x86_64")),
