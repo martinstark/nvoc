@@ -16,9 +16,10 @@ pub fn reset_gpu_settings<D: Gpu>(
 ) -> Result<(), AppError> {
     let mut ok = true;
     for setting in [
+        // First, because the offset may only be stable with the clock lock.
+        Setting::GpuOffset(clocks::DEFAULT_GRAPHICS_OFFSET),
         Setting::UnlockGpuClocks,
         Setting::UnlockMemClocks,
-        Setting::GpuOffset(clocks::DEFAULT_GRAPHICS_OFFSET),
         Setting::MemOffset(clocks::DEFAULT_MEMORY_OFFSET),
         Setting::DefaultPowerLimit { watts: None },
     ] {

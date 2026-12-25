@@ -125,6 +125,13 @@ sudo nvoc -d "regex:RTX 50[89]0" -o 856
 sudo nvoc -d "r:5060( Ti)?" -o 100
 ```
 
+A high core offset may only be stable with its clock lock. nvoc applies clocks,
+core offset, memory offset and power limit in that order, but if `-c` comes with
+an `-o` lower than the card's current offset, the core offset goes first. After a
+failure the rest is skipped. A reset clears the core offset before it unlocks the
+clocks, and tries every setting even if one fails. `--dry-run` shows this order,
+except that it lists XBAR and SYS first although an apply writes them last.
+
 Power limits are percentages of the GPU's default power limit. `nvoc` does not enforce a fixed percentage range; the card's NVML min/max power limits decide the effective watts.
 
 ### Results as JSON
@@ -142,6 +149,7 @@ sudo nvoc reset --json
 ]}]}
 ```
 
+- `results` are in the order nvoc worked through the settings, which is not fixed.
 - `setting` is `gpu_clocks`, `gpu_offset`, `mem_offset`, `power_limit` or, for
   reset only, `mem_clocks`. A power reset has `requested_percent` 100.
 - `status` is `applied`, `failed`, `skipped` (after a failure) or `preview`

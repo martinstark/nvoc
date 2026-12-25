@@ -1,7 +1,7 @@
 //! Clock queries use the verified NVML owner. Legacy operations keep their own handles.
 use super::{
     domain::{mw_to_w, PowerInfo},
-    outcome::{apply_text, reset_text, Line},
+    outcome::{apply_text, reset_text, Line, Outcome, Setting, Status},
     resolve_with,
 };
 use crate::{
@@ -46,18 +46,13 @@ pub(crate) fn preview_with(
     each(owner, spec, |device| {
         plan(device, offset).and_then(|description| {
             println!("{description}");
-            if let Some((min, max)) = params.clocks {
-                println!("clocks: {min}-{max}MHz (dry run)");
-            }
-            if let Some(value) = params.graphics_offset {
-                println!("gpu offset: {value:+}MHz (dry run)");
-            }
-            if let Some(value) = params.memory_offset {
-                println!("mem offset: {value:+}MHz (dry run)");
-            }
-            if let Some(percent) = params.power_limit {
-                let watts = target_power(device, percent)?;
-                println!("power limit: {percent}% ({watts}W) (dry run)");
+            let current_offset = || device.tuning().ok().map(|([graphics, _], _)| graphics);
+            for mut setting in super::overclock::ordered(params, current_offset) {
+                if let Setting::PowerLimit { percent, watts } = &mut setting {
+                    *watts = Some(target_power(device, *percent)?);
+                }
+                let status = Status::Preview;
+                print(apply_text(&Outcome { setting, status }));
             }
             Ok(())
         })
