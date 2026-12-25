@@ -39,12 +39,19 @@ nvoc holds it through the entire operation,
 including both parts of experimental reset. A busy GPU receives no writes.
 Other tools can still race the final read and write.
 
-An apply writes XBAR and SYS after the ordinary settings. With `-c`, domains whose
-frequency offset goes down are written and verified before them, in a write of
-their own, because the old offset may only be stable with the old clock lock. The
-last write then checks the whole request again. Only XBAR and SYS values are checked
-against their range before the first write. As in ordinary commands, the driver
-rejects an invalid `-o`, `-m` or `-c` when it is set.
+An apply writes XBAR and SYS after the ordinary settings. With `-c`, each value that
+moves to the safe side is written and verified before them, in a write of its own
+with the others that do. The safe side is a lower frequency offset or a higher
+voltage offset, so the frequency and voltage of a domain can be in different writes.
+The old values may only be stable with the old clock lock, and the new ones with the
+new lock. The last write then checks the whole request again.
+
+That a positive voltage offset is the safe side is an assumption. The ±5 mV requests
+[on the RTX 5090](#hardware-coverage) moved the voltage curves, but stability and
+physical voltages were not measured.
+
+Only XBAR and SYS values are checked against their range before the first write. As
+in ordinary commands, the driver rejects an invalid `-o`, `-m` or `-c` when it is set.
 
 Mixed commands check the NVML changes before rebuilding the request.
 Only selected four-byte frequency and voltage fields change in the fresh group. nvoc
@@ -68,12 +75,12 @@ lock, for `nvoc info --json`.
 - An apply checks the group first. If it cannot be written, it is `failed` and
   every ordinary setting is `skipped`. Otherwise the group is written last, and is
   `skipped` if an ordinary setting failed.
-- With `-c`, an apply first writes the domains whose frequency offset goes down, each
-  with its voltage. If that fails, everything else is `skipped`, so the clock lock
-  stays as it was. Once written, they stay `applied` whatever happens to the rest, unless
-  nvoc finds them changed: then they are `failed` with the ending above.
-- With `-c`, an apply also stops before the ordinary settings if another program raised
-  an offset above the requested one in the meantime.
+- With `-c`, an apply first writes the lower frequency and higher voltage offsets.
+  If that fails, everything else is `skipped`, so the clock lock stays as it was.
+  Once written, they stay `applied` whatever happens to the rest, unless nvoc finds
+  them changed: then they are `failed` with the ending above.
+- With `-c`, an apply also stops before the ordinary settings if another program
+  changed the card in the meantime so that one more value would have to go first.
 - A reset starts with the group and lists what it clears. A voltage that nvoc
   cannot write on the card is not listed. All four settings are `failed` if nvoc
   got no plan. The ordinary settings are always tried. If the check of the group

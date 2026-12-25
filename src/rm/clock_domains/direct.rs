@@ -60,8 +60,8 @@ pub(crate) struct Plan {
     targets: Vec<Patch>,
     /// The settings that the card does not have yet.
     pub pending: Vec<Setting>,
-    /// The part that lowers a frequency.
-    pub(in crate::rm) lowered: Option<Request>,
+    /// The part that moves to the safe side.
+    pub(in crate::rm) safer: Option<Request>,
     pub report: Vec<String>,
     pub(in crate::rm) preview: Vec<String>,
     pub(in crate::rm) blocker: Option<String>,
@@ -180,8 +180,9 @@ impl Snapshot {
             .is_ok_and(|plan| plan.needs_write(self))
     }
 
-    /// The domains of `request` whose frequency goes down, each with its voltage.
-    fn lowered(&self, request: Request) -> Option<Request> {
+    /// The values of `request` that move to the safe side: a lower frequency offset or a
+    /// higher voltage offset.
+    fn safer(&self, request: Request) -> Option<Request> {
         let Request::Set {
             xbar_mhz,
             sys_mhz,
@@ -191,18 +192,28 @@ impl Snapshot {
         else {
             return None;
         };
-        let lowers = |id, mhz: Option<i32>| {
-            let domain = self.domains.iter().find(|d| d.id == Some(id));
-            let current = domain.and_then(|d| d.offsets);
-            matches!((mhz, current), (Some(mhz), Some(current))
-                if i64::from(mhz) * 1000 < i64::from(current.frequency_khz))
+        let now = |id| self.domains.iter().find(|d| d.id == Some(id))?.offsets;
+        let raw = |value: &i32| i64::from(*value) * 1000;
+        let lower = |mhz: Option<i32>, now: Option<Offsets>| {
+            mhz.filter(|v| now.is_some_and(|now| raw(v) < now.frequency_khz.into()))
         };
-        let (xbar, sys) = (lowers(1, xbar_mhz), lowers(2, sys_mhz));
-        (xbar || sys).then_some(Request::Set {
-            xbar_mhz: xbar_mhz.filter(|_| xbar),
-            sys_mhz: sys_mhz.filter(|_| sys),
-            xbar_mv: xbar_mv.filter(|_| xbar),
-            sys_mv: sys_mv.filter(|_| sys),
+        let higher = |mv: Option<i32>, now: Option<Offsets>| {
+            let now = now.and_then(|now| now.msvdd_request_uv);
+            mv.filter(|v| now.is_some_and(|now| raw(v) > now.into()))
+        };
+        let (xbar, sys) = (now(1), now(2));
+        let values = [
+            lower(xbar_mhz, xbar),
+            lower(sys_mhz, sys),
+            higher(xbar_mv, xbar),
+            higher(sys_mv, sys),
+        ];
+        let [xbar_mhz, sys_mhz, xbar_mv, sys_mv] = values;
+        values.iter().any(Option::is_some).then_some(Request::Set {
+            xbar_mhz,
+            sys_mhz,
+            xbar_mv,
+            sys_mv,
         })
     }
 
@@ -218,7 +229,7 @@ impl Snapshot {
                 .map_err(|_| "invalid control size")?,
             targets: vec![],
             pending: vec![],
-            lowered: self.lowered(request),
+            safer: self.safer(request),
             report: vec![],
             preview: vec![],
             blocker: None,

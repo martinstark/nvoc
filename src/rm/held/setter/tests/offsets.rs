@@ -401,49 +401,59 @@ fn both(xbar_mhz: i32, sys_mhz: i32) -> crate::rm::Request {
     }
 }
 
-#[test]
-fn lowered_part_has_the_voltage_of_its_domain() {
-    use crate::rm::Request::{self, Set};
-    let (held, _, _) = live_fixture(|s| {
-        put(&mut s.control, XBAR, 100_000);
-        put(&mut s.control, SYS, (-50_000i32) as u32);
-    });
-    let snapshot = clock_domains::inspect_live(&held.device).unwrap();
-    let volts = |xbar_mhz, sys_mhz| Set {
+/// `[xbar, sys, xbar msvdd, sys msvdd]` in MHz and mV.
+const FIELDS: [usize; 4] = [XBAR, SYS, 0x90, 0x110];
+
+fn put_offsets(control: &mut [u8], offsets: [i32; 4]) {
+    for (at, value) in FIELDS.into_iter().zip(offsets) {
+        put(control, at, (value * 1000) as u32);
+    }
+}
+
+fn set([xbar_mhz, sys_mhz, xbar_mv, sys_mv]: [Option<i32>; 4]) -> crate::rm::Request {
+    crate::rm::Request::Set {
         xbar_mhz,
         sys_mhz,
-        xbar_mv: Some(5),
-        sys_mv: Some(-5),
-    };
-    let xbar_only = Some(Set {
-        xbar_mhz: Some(99),
-        sys_mhz: None,
-        xbar_mv: Some(5),
-        sys_mv: None,
-    });
-    let sys_only = Some(Set {
-        xbar_mhz: None,
-        sys_mhz: Some(-51),
-        xbar_mv: None,
-        sys_mv: Some(-5),
-    });
-    for (request, lowered) in [
-        (both(100, -50), None),
-        (both(101, -49), None),
-        (both(99, -51), Some(both(99, -51))),
-        (volts(Some(99), Some(0)), xbar_only),
-        (volts(Some(99), None), xbar_only),
-        (volts(Some(100), Some(-51)), sys_only),
-        (volts(None, None), None),
-        (Request::Reset, None),
+        xbar_mv,
+        sys_mv,
+    }
+}
+
+#[test]
+fn safer_values_are_lower_frequencies_and_higher_voltages() {
+    let (held, _, _) = live_fixture(|s| put_offsets(&mut s.control, [100, -50, 10, -10]));
+    let snapshot = clock_domains::inspect_live(&held.device).unwrap();
+    for (request, safer) in [
+        ([Some(100), Some(-50), Some(10), Some(-10)], [None; 4]),
+        ([Some(101), Some(-49), Some(9), Some(-11)], [None; 4]),
+        (
+            [Some(99), Some(-51), Some(11), Some(-9)],
+            [Some(99), Some(-51), Some(11), Some(-9)],
+        ),
+        (
+            [Some(99), Some(-49), Some(9), Some(-9)],
+            [Some(99), None, None, Some(-9)],
+        ),
+        (
+            [Some(101), Some(-51), Some(11), Some(-11)],
+            [None, Some(-51), Some(11), None],
+        ),
+        ([Some(99), None, None, None], [Some(99), None, None, None]),
+        ([None, Some(-51), None, None], [None, Some(-51), None, None]),
+        ([None, None, Some(11), None], [None, None, Some(11), None]),
+        ([None, None, None, Some(-9)], [None, None, None, Some(-9)]),
+        ([None, None, Some(9), None], [None; 4]),
     ] {
-        let plan = snapshot.live_plan(request).unwrap();
+        let plan = snapshot.live_plan(set(request)).unwrap();
+        let expected = (safer != [None; 4]).then_some(set(safer));
         assert_eq!(
-            format!("{:?}", plan.lowered),
-            format!("{lowered:?}"),
+            format!("{:?}", plan.safer),
+            format!("{expected:?}"),
             "{request:?}"
         );
     }
+    let reset = snapshot.live_plan(crate::rm::Request::Reset).unwrap();
+    assert!(reset.safer.is_none());
     for (xbar, sys, differs) in [(100, -50, false), (99, -50, true), (100, -49, true)] {
         assert_eq!(snapshot.differs(both(xbar, sys)), differs);
     }
@@ -452,56 +462,88 @@ fn lowered_part_has_the_voltage_of_its_domain() {
 
 /// Two changes under one lock, as an apply with a clock lock makes them.
 #[test]
-fn lowered_part_can_be_written_first() {
+fn safer_part_is_written_first() {
+    const NOW: [i32; 4] = [100, 0, 10, 0];
     let temp = Temp::new();
     let store = temp.open().unwrap();
     let lock = store.lock(UUID).unwrap();
-    let raised = Setting::Domain(Domain::SysOffset, 50);
-    // `interfere` stands for another program between the two.
-    for (sys, interfere, last_sets, pending) in [
-        (50, false, 1, vec![raised]),
-        (0, false, 0, vec![]),
-        (0, true, 1, vec![Setting::Domain(Domain::XbarOffset, 0)]),
+    let names = [
+        Domain::XbarOffset,
+        Domain::SysOffset,
+        Domain::XbarMsvdd,
+        Domain::SysMsvdd,
+    ];
+    // What the card has after the first write, and what another program makes of it.
+    for (request, between, other) in [
+        // Frequency and voltage down, then up.
+        ([Some(0), None, Some(5), None], [0, 0, 10, 0], None),
+        ([Some(150), None, Some(20), None], [100, 0, 20, 0], None),
+        // One domain each way.
+        ([Some(0), Some(50), Some(20), Some(-5)], [0, 0, 20, 0], None),
+        (
+            [Some(150), Some(-50), Some(5), Some(5)],
+            [100, -50, 10, 5],
+            None,
+        ),
+        // One value, and nothing left for the last write.
+        ([None, None, Some(20), None], [100, 0, 20, 0], None),
+        ([Some(0), None, None, None], [0, 0, 10, 0], None),
+        // The first write is undone, or a value of the last one becomes less safe.
+        ([Some(0), Some(50), None, None], [0, 0, 10, 0], Some(NOW)),
+        ([None, None, Some(20), None], [100, 0, 20, 0], Some(NOW)),
+        (
+            [Some(0), Some(50), None, None],
+            [0, 0, 10, 0],
+            Some([0, 60, 10, 0]),
+        ),
+        (
+            [Some(0), None, Some(5), None],
+            [0, 0, 10, 0],
+            Some([0, 0, 0, 0]),
+        ),
     ] {
         let tuning = Cell::new(([0, 0], [1, 2, 3, 4]));
-        let request = both(0, sys);
-        let (held, fake, signals) = live_fixture(|s| put(&mut s.control, XBAR, 100_000));
-        let lowered = clock_domains::inspect_live(&held.device)
-            .unwrap()
-            .live_plan(request)
-            .unwrap()
-            .lowered
-            .unwrap();
+        let (held, fake, signals) = live_fixture(|s| put_offsets(&mut s.control, NOW));
+        let mut expected = fake.0.borrow().control.clone();
+        let snapshot = clock_domains::inspect_live(&held.device).unwrap();
+        let safer = snapshot.live_plan(set(request)).unwrap().safer.unwrap();
         let card = FakeCard {
             tuning: &tuning,
             signals,
         };
-        let plan =
-            live::change(held, &lock, lowered, [None; 2], None, card, |_, _| Ok(())).unwrap();
-        assert_eq!(plan.settings(), [Setting::Domain(Domain::XbarOffset, 0)]);
-        assert_eq!(fake.0.borrow().sets.len(), 1);
-        let mut control = fake.0.borrow().control.clone();
-        assert_eq!(control[XBAR..XBAR + 4], [0; 4]);
-        if interfere {
-            put(&mut control, XBAR, 100_000);
-        }
+        live::change(held, &lock, safer, [None; 2], None, card, |_, _| Ok(())).unwrap();
+        put_offsets(&mut expected, between);
+        assert_eq!(fake.0.borrow().sets, [expected.clone()], "{request:?}");
 
-        let (held, fake, signals) = live_fixture(|s| s.control = control);
+        let start = other.unwrap_or(between);
+        put_offsets(&mut expected, start);
+        let (held, fake, signals) = live_fixture(|s| s.control = expected.clone());
         let card = FakeCard {
             tuning: &tuning,
             signals,
         };
+        let all = set(request);
         let mut seen = None;
-        let plan = live::change(held, &lock, request, [None; 2], None, card, |p, lowers| {
+        live::change(held, &lock, all, [None; 2], None, card, |pending, safer| {
             assert!(fake.0.borrow().sets.is_empty());
-            seen = Some(p.to_vec());
-            assert_eq!(lowers, interfere);
+            seen = Some((pending.to_vec(), safer));
             Ok(())
         })
         .unwrap();
-        assert_eq!(seen.unwrap(), pending);
-        assert_eq!(plan.settings().len(), 2);
-        assert_eq!(fake.0.borrow().sets.len(), last_sets);
+        let (mut pending, safer) = seen.unwrap();
+        assert_eq!(safer, other.is_some(), "{request:?}");
+        let mut left: Vec<_> = (0..4)
+            .filter(|i| request[*i].is_some_and(|v| v != start[*i]))
+            .map(|i| Setting::Domain(names[i], request[i].unwrap()))
+            .collect();
+        for settings in [&mut pending, &mut left] {
+            settings.sort_by_key(|s| format!("{s:?}"));
+        }
+        assert_eq!(pending, left);
+        let end: Vec<_> = (0..4).map(|i| request[i].unwrap_or(start[i])).collect();
+        put_offsets(&mut expected, end.try_into().unwrap());
+        assert_eq!(fake.0.borrow().control, expected);
+        assert_eq!(fake.0.borrow().sets.len(), usize::from(!left.is_empty()));
     }
 }
 

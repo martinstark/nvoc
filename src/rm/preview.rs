@@ -13,7 +13,7 @@ pub(crate) struct Preview {
     pub summary: String,
     pub targets: Vec<Setting>,
     /// What to write before a clock lock.
-    pub lowered: Option<Request>,
+    pub safer: Option<Request>,
 }
 
 impl Preview {
@@ -62,7 +62,7 @@ pub(super) fn describe(
             observation.snapshot.profile, observation.driver
         ),
         targets,
-        lowered: plan.lowered,
+        safer: plan.safer,
     };
     let result = match plan.blocker {
         Some(reason) => Err(reason),

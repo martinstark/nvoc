@@ -53,8 +53,8 @@ fn group(params: &OverclockParams) -> Vec<Setting> {
 }
 
 /// The settings of the group to write before and after the ordinary ones.
-fn split(params: &OverclockParams, lowered: Option<Request>) -> (Vec<Setting>, Vec<Setting>) {
-    let first = lowered.map(settings).unwrap_or_default();
+fn split(params: &OverclockParams, safer: Option<Request>) -> (Vec<Setting>, Vec<Setting>) {
+    let first = safer.map(settings).unwrap_or_default();
     let last = group(params).into_iter().filter(|s| !first.contains(s));
     let last = last.collect();
     (first, last)
@@ -180,8 +180,8 @@ pub(crate) fn preview_with(
                 return Err(sink.in_outcome(error(e.to_string())));
             }
         };
-        let lowered = preview.lowered.filter(|_| params.clocks.is_some());
-        let (first, last) = split(params, lowered);
+        let safer = preview.safer.filter(|_| params.clocks.is_some());
+        let (first, last) = split(params, safer);
         let show = |sink: &mut Sink<'_>, settings: Vec<Setting>| {
             for (target, line) in preview.targets.iter().zip(&preview.lines) {
                 if settings.contains(target) {
@@ -304,11 +304,12 @@ pub(crate) trait Card {
     /// In watts.
     fn target_power(&self, percent: u32) -> Result<u32, String>;
     fn open_ordinary(&self) -> crate::nvml::Result<Self::Ordinary>;
-    /// Check that all of `request` can be written, and return the part that lowers a frequency.
-    fn lowered(&self, request: Request) -> Result<Option<Request>, GroupError>;
+    /// Check that all of `request` can be written, and return the part that moves to the
+    /// safe side.
+    fn safer(&self, request: Request) -> Result<Option<Request>, GroupError>;
     /// Run `ordinary` and then write `request`. `offsets` and `power_mw` are what `ordinary`
-    /// sets. It gets the settings that the card does not have yet, and whether that lowers a
-    /// frequency.
+    /// sets. It gets the settings that the card does not have yet, and whether that moves
+    /// one to the safe side.
     fn set(
         &self,
         request: Request,
@@ -339,8 +340,8 @@ impl Card for Locked<'_> {
         Ok(device)
     }
 
-    fn lowered(&self, request: Request) -> Result<Option<Request>, GroupError> {
-        rm::preview::offsets(self.device, request).map(|preview| preview.lowered)
+    fn safer(&self, request: Request) -> Result<Option<Request>, GroupError> {
+        rm::preview::offsets(self.device, request).map(|preview| preview.safer)
     }
 
     fn set(
@@ -369,12 +370,13 @@ fn power_failed(params: &OverclockParams, sink: &mut Sink<'_>, e: String) -> App
     sink.in_outcome(error(e))
 }
 
-const LOST: &str = "the lowered offsets changed after they were written";
-const RAISED: &str = "an XBAR or SYS offset rose during the command";
+const LOST: &str = "the safer offsets changed after they were written";
+const LESS_SAFE: &str = "an XBAR or SYS offset became less safe during the command";
 
-/// With a clock lock, lowered XBAR and SYS offsets are written and verified on their own before
-/// it, because the old ones may only be stable with the old lock. `Card::set` then runs the
-/// ordinary settings and writes the rest.
+/// The old XBAR and SYS offsets may only be stable with the old clock lock, and the new ones
+/// with the new lock. So with a lock, the values that move to the safe side (a lower frequency
+/// or a higher voltage) are written and verified on their own before it. `Card::set` then runs
+/// the ordinary settings and writes the rest.
 pub(crate) fn apply_one(
     params: &OverclockParams,
     sink: &mut Sink<'_>,
@@ -394,21 +396,21 @@ pub(crate) fn apply_one(
         Ok(watts) => watts.map(w_to_mw),
         Err(e) => return Err(power_failed(params, sink, e)),
     };
-    let lowered = match params.clocks.map(|_| card.lowered(request(params))) {
+    let safer = match params.clocks.map(|_| card.safer(request(params))) {
         None => None,
-        Some(Ok(lowered)) => lowered,
+        Some(Ok(safer)) => safer,
         Some(Err(e)) => {
             sink.group(group(params), group_status(&e));
             sink.skip(settings);
             return Err(sink.in_outcome(error(e.reason)));
         }
     };
-    let (first, last) = split(params, lowered);
-    if let Some(lowered) = lowered {
+    let (first, last) = split(params, safer);
+    if let Some(safer) = safer {
         if let Err(e) = card.open_ordinary() {
             return Err(AppError::new("gpu", e).or_kind(ErrorKind::Device));
         }
-        if let Err(e) = card.set(lowered, [None; 2], None, &mut |_, _| Ok(())) {
+        if let Err(e) = card.set(safer, [None; 2], None, &mut |_, _| Ok(())) {
             sink.group(first, group_status(&e));
             sink.skip(settings);
             sink.skip(last);
@@ -426,42 +428,47 @@ pub(crate) fn apply_one(
     let mut seen_lost = false;
     let mut ordinary = Ordinary::NotRun;
     let offsets = [params.graphics_offset, params.memory_offset];
-    let result = card.set(request(params), offsets, power, &mut |pending, lowers| {
-        seen_lost = first.iter().any(|setting| pending.contains(setting));
-        if seen_lost {
-            return Err(LOST.into());
-        }
-        if lowers && params.clocks.is_some() {
-            return Err(RAISED.into());
-        }
-        if settings.is_empty() {
-            return Ok(());
-        }
-        let device = card.open_ordinary().map_err(|e| {
-            ordinary = Ordinary::Unopened(ErrorKind::from(&e));
-            e.user_message().to_string()
-        })?;
-        ordinary = Ordinary::Failed;
-        super::overclock::apply(device, params, &mut |o| sink.report(o, apply_text)).map_err(
-            |e| match (first.is_empty(), last.is_empty()) {
-                (true, _) => format!("{e}, skipping experimental offsets"),
-                (false, true) => e.to_string(),
-                (false, false) => format!("{e}, skipping the other experimental offsets"),
-            },
-        )?;
-        ordinary = Ordinary::Applied;
-        Ok(())
-    });
+    let result = card.set(
+        request(params),
+        offsets,
+        power,
+        &mut |pending, gets_safer| {
+            seen_lost = first.iter().any(|setting| pending.contains(setting));
+            if seen_lost {
+                return Err(LOST.into());
+            }
+            if gets_safer && params.clocks.is_some() {
+                return Err(LESS_SAFE.into());
+            }
+            if settings.is_empty() {
+                return Ok(());
+            }
+            let device = card.open_ordinary().map_err(|e| {
+                ordinary = Ordinary::Unopened(ErrorKind::from(&e));
+                e.user_message().to_string()
+            })?;
+            ordinary = Ordinary::Failed;
+            super::overclock::apply(device, params, &mut |o| sink.report(o, apply_text)).map_err(
+                |e| match (first.is_empty(), last.is_empty()) {
+                    (true, _) => format!("{e}, skipping experimental offsets"),
+                    (false, true) => e.to_string(),
+                    (false, false) => format!("{e}, skipping the other experimental offsets"),
+                },
+            )?;
+            ordinary = Ordinary::Applied;
+            Ok(())
+        },
+    );
     let Err(e) = result else {
         sink.applied(last);
         return Ok(());
     };
-    let lost = seen_lost || lowered.is_some_and(|lowered| card.changed(lowered));
+    let lost = seen_lost || safer.is_some_and(|safer| card.changed(safer));
     let mut text = match (first.is_empty() || lost, ordinary == Ordinary::Applied) {
         (true, false) => e.to_string(),
         (true, true) => format!("ordinary settings applied, {e}"),
-        (false, false) => format!("lowered offsets applied, {e}"),
-        (false, true) => format!("lowered offsets and ordinary settings applied, {e}"),
+        (false, false) => format!("safer offsets applied, {e}"),
+        (false, true) => format!("safer offsets and ordinary settings applied, {e}"),
     };
     if lost {
         let status = Status::Failed(format!("{LOST}{MAYBE_WRITTEN}"));
