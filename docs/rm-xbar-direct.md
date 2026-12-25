@@ -39,6 +39,13 @@ nvoc holds it through the entire operation,
 including both parts of experimental reset. A busy GPU receives no writes.
 Other tools can still race the final read and write.
 
+An apply writes XBAR and SYS after the ordinary settings. With `-c`, domains whose
+frequency offset goes down are written and verified before them, in a write of
+their own, because the old offset may only be stable with the old clock lock. The
+last write then checks the whole request again. Only XBAR and SYS values are checked
+against their range before the first write. As in ordinary commands, the driver
+rejects an invalid `-o`, `-m` or `-c` when it is set.
+
 Mixed commands check the NVML changes before rebuilding the request.
 Only selected four-byte frequency and voltage fields change in the fresh group. nvoc
 verifies the full readback, graphics and memory offsets, and power limits.
@@ -52,8 +59,8 @@ lock, for `nvoc info --json`.
 
 `--experimental --json` prints the same document as [ordinary commands](../README.md#results-as-json).
 
-- XBAR and SYS settings are written as one group, so all of them have the same
-  `status` and `error`. The error names the one that is the problem, if any.
+- XBAR and SYS settings that are written together have the same `status` and
+  `error`. The error names the one that is the problem, if any.
 - `applied` means that the readback matched, or that no write was needed.
 - `failed` means that nothing was written, unless `error` ends with
   `the offsets may have been written`: then the driver or a check after the write
@@ -61,14 +68,20 @@ lock, for `nvoc info --json`.
 - An apply checks the group first. If it cannot be written, it is `failed` and
   every ordinary setting is `skipped`. Otherwise the group is written last, and is
   `skipped` if an ordinary setting failed.
+- With `-c`, an apply first writes the domains whose frequency offset goes down, each
+  with its voltage. If that fails, everything else is `skipped`, so the clock lock
+  stays as it was. Once written, they stay `applied` whatever happens to the rest, unless
+  nvoc finds them changed: then they are `failed` with the ending above.
+- With `-c`, an apply also stops before the ordinary settings if another program raised
+  an offset above the requested one in the meantime.
 - A reset starts with the group and lists what it clears. A voltage that nvoc
   cannot write on the card is not listed. All four settings are `failed` if nvoc
   got no plan. The ordinary settings are always tried. If the check of the group
   after them fails, it is `failed` with the ending above.
 - `results` of a dry run are in the order of the real command.
-- A GPU can have `error` next to `results` if the driver connection did not close
-  and no result says so. An error while unloading NVML
-  is at the top level.
+- A GPU can have `error` next to `results` if no result says what went wrong, for
+  example if the driver connection did not close. An error while unloading NVML is
+  at the top level.
 
 ## Voltage requests
 

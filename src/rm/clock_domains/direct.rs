@@ -39,10 +39,26 @@ struct Patch {
     raw: i32,
 }
 
+impl Patch {
+    fn setting(&self) -> Setting {
+        let name = match (self.id, self.field) {
+            (1, Field::Frequency) => Name::XbarOffset,
+            (1, Field::Msvdd) => Name::XbarMsvdd,
+            (_, Field::Frequency) => Name::SysOffset,
+            (_, Field::Msvdd) => Name::SysMsvdd,
+        };
+        Setting::Domain(name, self.raw / 1000)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Plan {
     pub(in crate::rm) image: [u8; CONTROL_SIZE],
     targets: Vec<Patch>,
+    /// The settings that the card does not have yet.
+    pub pending: Vec<Setting>,
+    /// The part that lowers a frequency.
+    pub(in crate::rm) lowered: Option<Request>,
     pub report: Vec<String>,
     pub(in crate::rm) preview: Vec<String>,
     pub(in crate::rm) blocker: Option<String>,
@@ -92,16 +108,7 @@ impl std::fmt::Display for GroupError {
 
 impl Plan {
     pub(crate) fn settings(&self) -> Vec<Setting> {
-        let setting = |target: &Patch| {
-            let name = match (target.id, target.field) {
-                (1, Field::Frequency) => Name::XbarOffset,
-                (1, Field::Msvdd) => Name::XbarMsvdd,
-                (_, Field::Frequency) => Name::SysOffset,
-                (_, Field::Msvdd) => Name::SysMsvdd,
-            };
-            Setting::Domain(name, target.raw / 1000)
-        };
-        self.targets.iter().map(setting).collect()
+        self.targets.iter().map(Patch::setting).collect()
     }
 
     pub(in crate::rm) fn needs_write(&self, snapshot: &Snapshot) -> bool {
@@ -155,6 +162,38 @@ impl Snapshot {
         Ok(plan)
     }
 
+    /// Whether the card does not have the requested values.
+    pub(in crate::rm) fn differs(&self, request: Request) -> bool {
+        self.live_plan(request)
+            .is_ok_and(|plan| plan.needs_write(self))
+    }
+
+    /// The domains of `request` whose frequency goes down, each with its voltage.
+    fn lowered(&self, request: Request) -> Option<Request> {
+        let Request::Set {
+            xbar_mhz,
+            sys_mhz,
+            xbar_mv,
+            sys_mv,
+        } = request
+        else {
+            return None;
+        };
+        let lowers = |id, mhz: Option<i32>| {
+            let domain = self.domains.iter().find(|d| d.id == Some(id));
+            let current = domain.and_then(|d| d.offsets);
+            matches!((mhz, current), (Some(mhz), Some(current))
+                if i64::from(mhz) * 1000 < i64::from(current.frequency_khz))
+        };
+        let (xbar, sys) = (lowers(1, xbar_mhz), lowers(2, sys_mhz));
+        (xbar || sys).then_some(Request::Set {
+            xbar_mhz: xbar_mhz.filter(|_| xbar),
+            sys_mhz: sys_mhz.filter(|_| sys),
+            xbar_mv: xbar_mv.filter(|_| xbar),
+            sys_mv: sys_mv.filter(|_| sys),
+        })
+    }
+
     pub(in crate::rm) fn plan(
         &self,
         request: Request,
@@ -166,6 +205,8 @@ impl Snapshot {
                 .try_into()
                 .map_err(|_| "invalid control size")?,
             targets: vec![],
+            pending: vec![],
+            lowered: self.lowered(request),
             report: vec![],
             preview: vec![],
             blocker: None,
@@ -255,7 +296,11 @@ impl Snapshot {
                 let line = format!("{label} offset: {value:+}{unit}");
                 plan.preview.push(format!("{line} (dry run)\n{label}: configured {:+}{unit}, {source} {min:+}..{max:+}{unit} ({action})", f64::from(old)/1000.0));
                 plan.report.push(line);
-                plan.targets.push(Patch { id, at, raw, field });
+                let patch = Patch { id, at, raw, field };
+                if old != raw {
+                    plan.pending.push(patch.setting());
+                }
+                plan.targets.push(patch);
                 plan.image[at..at + 4].copy_from_slice(&raw.to_le_bytes());
             }
         }

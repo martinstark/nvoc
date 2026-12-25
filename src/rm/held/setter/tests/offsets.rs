@@ -327,7 +327,7 @@ fn change(
         [Some(50), None],
         Some(9),
         card,
-        || {
+        |_, _| {
             assert!(fake.0.borrow().sets.is_empty(), "the group goes last");
             legacy?;
             put(&mut fake.0.borrow_mut().control, 0x48, 50_000);
@@ -387,6 +387,180 @@ fn change_reports_what_happened_to_the_group() {
     let e = result.unwrap_err();
     assert!(e.reason.contains("outside driver range"), "{e}");
     assert_eq!((e.written, e.targets, sets), (Written::No, None, 0));
+}
+
+const XBAR: usize = 0x88;
+const SYS: usize = 0x108;
+
+fn both(xbar_mhz: i32, sys_mhz: i32) -> crate::rm::Request {
+    crate::rm::Request::Set {
+        xbar_mhz: Some(xbar_mhz),
+        sys_mhz: Some(sys_mhz),
+        xbar_mv: None,
+        sys_mv: None,
+    }
+}
+
+#[test]
+fn lowered_part_has_the_voltage_of_its_domain() {
+    use crate::rm::Request::{self, Set};
+    let (held, _, _) = live_fixture(|s| {
+        put(&mut s.control, XBAR, 100_000);
+        put(&mut s.control, SYS, (-50_000i32) as u32);
+    });
+    let snapshot = clock_domains::inspect_live(&held.device).unwrap();
+    let volts = |xbar_mhz, sys_mhz| Set {
+        xbar_mhz,
+        sys_mhz,
+        xbar_mv: Some(5),
+        sys_mv: Some(-5),
+    };
+    let xbar_only = Some(Set {
+        xbar_mhz: Some(99),
+        sys_mhz: None,
+        xbar_mv: Some(5),
+        sys_mv: None,
+    });
+    let sys_only = Some(Set {
+        xbar_mhz: None,
+        sys_mhz: Some(-51),
+        xbar_mv: None,
+        sys_mv: Some(-5),
+    });
+    for (request, lowered) in [
+        (both(100, -50), None),
+        (both(101, -49), None),
+        (both(99, -51), Some(both(99, -51))),
+        (volts(Some(99), Some(0)), xbar_only),
+        (volts(Some(99), None), xbar_only),
+        (volts(Some(100), Some(-51)), sys_only),
+        (volts(None, None), None),
+        (Request::Reset, None),
+    ] {
+        let plan = snapshot.live_plan(request).unwrap();
+        assert_eq!(
+            format!("{:?}", plan.lowered),
+            format!("{lowered:?}"),
+            "{request:?}"
+        );
+    }
+    for (xbar, sys, differs) in [(100, -50, false), (99, -50, true), (100, -49, true)] {
+        assert_eq!(snapshot.differs(both(xbar, sys)), differs);
+    }
+    held.close().unwrap();
+}
+
+/// Two changes under one lock, as an apply with a clock lock makes them.
+#[test]
+fn lowered_part_can_be_written_first() {
+    let temp = Temp::new();
+    let store = temp.open().unwrap();
+    let lock = store.lock(UUID).unwrap();
+    let raised = Setting::Domain(Domain::SysOffset, 50);
+    // `interfere` stands for another program between the two.
+    for (sys, interfere, last_sets, pending) in [
+        (50, false, 1, vec![raised]),
+        (0, false, 0, vec![]),
+        (0, true, 1, vec![Setting::Domain(Domain::XbarOffset, 0)]),
+    ] {
+        let tuning = Cell::new(([0, 0], [1, 2, 3, 4]));
+        let request = both(0, sys);
+        let (held, fake, signals) = live_fixture(|s| put(&mut s.control, XBAR, 100_000));
+        let lowered = clock_domains::inspect_live(&held.device)
+            .unwrap()
+            .live_plan(request)
+            .unwrap()
+            .lowered
+            .unwrap();
+        let card = FakeCard {
+            tuning: &tuning,
+            signals,
+        };
+        let plan =
+            live::change(held, &lock, lowered, [None; 2], None, card, |_, _| Ok(())).unwrap();
+        assert_eq!(plan.settings(), [Setting::Domain(Domain::XbarOffset, 0)]);
+        assert_eq!(fake.0.borrow().sets.len(), 1);
+        let mut control = fake.0.borrow().control.clone();
+        assert_eq!(control[XBAR..XBAR + 4], [0; 4]);
+        if interfere {
+            put(&mut control, XBAR, 100_000);
+        }
+
+        let (held, fake, signals) = live_fixture(|s| s.control = control);
+        let card = FakeCard {
+            tuning: &tuning,
+            signals,
+        };
+        let mut seen = None;
+        let plan = live::change(held, &lock, request, [None; 2], None, card, |p, lowers| {
+            assert!(fake.0.borrow().sets.is_empty());
+            seen = Some(p.to_vec());
+            assert_eq!(lowers, interfere);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen.unwrap(), pending);
+        assert_eq!(plan.settings().len(), 2);
+        assert_eq!(fake.0.borrow().sets.len(), last_sets);
+    }
+}
+
+#[test]
+fn change_stops_if_something_else_changes_the_card() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum When {
+        Preflight,
+        NoTuning,
+        OtherTuning,
+        OtherControl,
+    }
+    use When::*;
+    const TUNING: &str = "unexpected NVML offset or power readback, skipping experimental offsets";
+    let temp = Temp::new();
+    let store = temp.open().unwrap();
+    let lock = store.lock(UUID).unwrap();
+    // 0 is what the card already has, so there is no write whose own checks could stop it.
+    for (when, mhz, error) in [
+        (Preflight, 100, "clock group changed during preflight"),
+        (NoTuning, 0, TUNING),
+        (NoTuning, 100, TUNING),
+        (OtherTuning, 0, TUNING),
+        (OtherControl, 0, "unexpected RM change during NVML tuning"),
+        (OtherControl, 100, "unexpected RM change during NVML tuning"),
+    ] {
+        let (held, fake, signals) = live_fixture(|_| {});
+        if when == Preflight {
+            let fake = fake.clone();
+            *signals.on_poll.borrow_mut() = Some(Box::new(move |polls| {
+                if polls == 1 {
+                    fake.0.borrow_mut().control[0x38] ^= 1;
+                }
+            }));
+        }
+        let tuning = Cell::new(([0, 0], [1, 2, 3, 4]));
+        let card = FakeCard {
+            tuning: &tuning,
+            signals,
+        };
+        let offsets = [Some(50), None];
+        let result = live::change(held, &lock, xbar(mhz), offsets, None, card, |_, _| {
+            assert!(when != Preflight, "the ordinary settings must not run");
+            put(&mut fake.0.borrow_mut().control, 0x48, 50_000);
+            match when {
+                NoTuning => {}
+                OtherTuning => tuning.set(([50, 7], [1, 2, 3, 4])),
+                _ => tuning.set(([50, 0], [1, 2, 3, 4])),
+            }
+            if when == OtherControl {
+                fake.0.borrow_mut().control[0x38] ^= 1;
+            }
+            Ok(())
+        });
+        let e = result.unwrap_err();
+        assert!(e.reason.contains(error), "{e}");
+        assert_eq!(e.written, Written::No);
+        assert!(fake.0.borrow().sets.is_empty());
+    }
 }
 
 // Literal R615 capture locations, independent of the planner and decoder.

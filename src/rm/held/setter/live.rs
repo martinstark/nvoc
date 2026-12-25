@@ -1,6 +1,7 @@
 //! Independent SET qualification for an observed, selected GPU.
 //! The private GET ABI does not advertise an equivalent SET contract.
 use super::*;
+use crate::gpu::outcome::Setting;
 use crate::rm::{
     clock_domains::{
         direct::{GroupError, Plan, Request, Written},
@@ -217,13 +218,15 @@ impl Card for crate::rm::Selected<'_> {
 
 /// Only this process's fresh control image is eligible. A reset is simply
 /// another absolute request with a zero offset, never a saved-group replay.
+/// `legacy` runs before the write. It gets the settings that the write will change, and
+/// whether that lowers a frequency.
 pub(crate) fn set_offset(
     mut selected: crate::rm::Selected<'_>,
-    lock: &mut crate::rm::lock::LockedGpu<'_>,
+    lock: &crate::rm::lock::LockedGpu<'_>,
     request: Request,
     offsets: [Option<i32>; 2],
     power_mw: Option<u32>,
-    legacy: impl FnOnce() -> Result<(), String>,
+    legacy: impl FnOnce(&[Setting], bool) -> Result<(), String>,
 ) -> Result<Plan, GroupError> {
     lock.check_journals().map_err(|e| e.to_string())?;
     let initial = selected.probe().map_err(|e| e.to_string())?;
@@ -244,7 +247,7 @@ pub(super) fn change<T: Transport, E: Environment>(
     offsets: [Option<i32>; 2],
     power_mw: Option<u32>,
     selected: impl Card,
-    legacy: impl FnOnce() -> Result<(), String>,
+    legacy: impl FnOnce(&[Setting], bool) -> Result<(), String>,
 ) -> Result<Plan, GroupError> {
     let mut targets = None;
     let mut written = Written::No;
@@ -272,7 +275,7 @@ pub(super) fn change<T: Transport, E: Environment>(
         if let Some(mw) = power_mw {
             tuning.1[0] = mw;
         }
-        legacy()?;
+        legacy(&plan.pending, plan.lowered.is_some())?;
         if selected.tuning()? != tuning {
             return Err(
                 "unexpected NVML offset or power readback, skipping experimental offsets".into(),

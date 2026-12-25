@@ -1028,10 +1028,10 @@ mod clock_record {
 mod experimental {
     use super::*;
     use crate::gpu::experimental::{
-        apply_one, each, preview_with, reset_each, reset_one, with_cleanup,
+        apply_one, each, preview_with, reset_each, reset_one, with_cleanup, Card, RunOrdinary,
     };
     use crate::gpu::outcome::{Domain, Setting};
-    use crate::rm::{preview::Preview, GroupError, Installed, Written};
+    use crate::rm::{preview::Preview, GroupError, Installed, Request, Written};
     use std::cell::Cell;
 
     /// What happens to the group. Only `Blocked` and `NoPlan` stop before the ordinary settings.
@@ -1081,8 +1081,193 @@ mod experimental {
         (world.log.take(), ok)
     }
 
+    /// The XBAR and SYS frequency offsets of a card, and what happens to its group.
+    #[derive(Clone, Copy)]
+    struct Offsets {
+        now: [i32; 2],
+        /// The write of the lowered offsets before the ordinary settings.
+        first: Group,
+        last: Group,
+        /// Another program undoes the first write.
+        lost: Option<Lost>,
+        /// Another program raises an offset before the second write.
+        raised: bool,
+        /// The ordinary device only opens once.
+        opens_once: bool,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Lost {
+        /// Before the second write.
+        Before,
+        /// Before the second write, but it cannot be read afterwards.
+        Unreadable,
+        During,
+    }
+
+    impl From<Group> for Offsets {
+        fn from(last: Group) -> Self {
+            Self {
+                now: [0; 2],
+                first: Written,
+                last,
+                lost: None,
+                raised: false,
+                opens_once: false,
+            }
+        }
+    }
+
+    /// XBAR has +100 and SYS has 0.
+    fn from_100(first: Group, last: Group) -> Offsets {
+        Offsets {
+            now: [100, 0],
+            first,
+            ..last.into()
+        }
+    }
+
+    fn targets(request: Request) -> Vec<Setting> {
+        let Request::Set {
+            xbar_mhz,
+            sys_mhz,
+            xbar_mv,
+            sys_mv,
+        } = request
+        else {
+            unreachable!()
+        };
+        [
+            xbar_mhz.map(|v| Setting::Domain(Domain::XbarOffset, v)),
+            xbar_mv.map(|v| Setting::Domain(Domain::XbarMsvdd, v)),
+            sys_mhz.map(|v| Setting::Domain(Domain::SysOffset, v)),
+            sys_mv.map(|v| Setting::Domain(Domain::SysMsvdd, v)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// Stands in for `Plan::lowered`, which has its own test.
+    fn lowered(request: Request, now: [i32; 2]) -> Option<Request> {
+        let Request::Set {
+            xbar_mhz,
+            sys_mhz,
+            xbar_mv,
+            sys_mv,
+        } = request
+        else {
+            unreachable!()
+        };
+        let xbar = xbar_mhz.is_some_and(|v| v < now[0]);
+        let sys = sys_mhz.is_some_and(|v| v < now[1]);
+        (xbar || sys).then_some(Request::Set {
+            xbar_mhz: xbar_mhz.filter(|_| xbar),
+            sys_mhz: sys_mhz.filter(|_| sys),
+            xbar_mv: xbar_mv.filter(|_| xbar),
+            sys_mv: sys_mv.filter(|_| sys),
+        })
+    }
+
+    struct FakeCard<'a> {
+        device: Fake<'a>,
+        offsets: Offsets,
+        /// The first write is still to come.
+        lowers: Cell<bool>,
+        /// What the first write changed.
+        written: RefCell<Vec<Setting>>,
+        opened: Cell<bool>,
+        all: Vec<Setting>,
+        ordinary: [Option<i32>; 2],
+    }
+
+    impl<'a> Card for FakeCard<'a> {
+        type Ordinary = Fake<'a>;
+
+        fn target_power(&self, percent: u32) -> Result<u32, String> {
+            let info = self.device.power_info();
+            let info = info.map_err(|e| e.user_message().to_owned())?;
+            Ok(info.effective_watts_from_percentage(percent))
+        }
+
+        fn open_ordinary(&self) -> NvmlResult<Fake<'a>> {
+            if self.opened.replace(true) && self.offsets.opens_once {
+                return Err(NvmlError::GpuIsLost);
+            }
+            self.device.validate().map(|()| self.device)
+        }
+
+        fn lowered(&self, request: Request) -> Result<Option<Request>, GroupError> {
+            assert_eq!(targets(request), self.all, "all of the request is checked");
+            if self.offsets.last == Blocked {
+                return Err("outside driver range".to_owned().into());
+            }
+            let lowered = lowered(request, self.offsets.now);
+            self.lowers.set(lowered.is_some());
+            Ok(lowered)
+        }
+
+        fn set(
+            &self,
+            request: Request,
+            offsets: [Option<i32>; 2],
+            power_mw: Option<u32>,
+            ordinary: &mut RunOrdinary<'_>,
+        ) -> Result<(), GroupError> {
+            let id = self.device.id;
+            let request = targets(request);
+            let is_first = self.lowers.take();
+            let group = if is_first {
+                self.offsets.first
+            } else {
+                self.offsets.last
+            };
+            if matches!(group, Blocked | NoPlan) {
+                return Err("outside driver range".to_owned().into());
+            }
+            let mut pending = request.clone();
+            let lost = matches!(self.offsets.lost, Some(Lost::Before | Lost::Unreadable));
+            if !lost {
+                pending.retain(|s| !self.written.borrow().contains(s));
+            }
+            if !is_first {
+                assert_eq!(offsets, self.ordinary);
+            }
+            if let Err(e) = ordinary(&pending, is_first || lost || self.offsets.raised) {
+                return Err(match group {
+                    UNCLOSED_EARLY => GroupError {
+                        unclosed: Some("RM close failed: x".into()),
+                        ..format!("{e}, RM close failed: x").into()
+                    },
+                    _ => e.into(),
+                });
+            }
+            if is_first {
+                assert_eq!((offsets, power_mw), ([None; 2], None));
+                let labels: Vec<_> = request.iter().map(Setting::label).collect();
+                self.device
+                    .log(format!("{id} lowered {}", labels.join(", ")));
+                self.written.replace(request);
+            } else {
+                self.device.log(format!("{id} group, power {power_mw:?}"));
+            }
+            match group {
+                Fails(reason, written) => Err(group_error(reason, written, None)),
+                _ => Ok(()),
+            }
+        }
+
+        fn changed(&self, _: Request) -> bool {
+            matches!(self.offsets.lost, Some(Lost::Before | Lost::During))
+        }
+    }
+
     /// `groups` has one entry for each GPU of the mock that `args` selects, from 0.
-    fn apply(world: &World, args: &str, groups: &[Group]) -> (Vec<String>, bool) {
+    fn apply<G: Copy + Into<Offsets>>(
+        world: &World,
+        args: &str,
+        groups: &[G],
+    ) -> (Vec<String>, bool) {
         let args = ["nvoc", "--experimental"]
             .into_iter()
             .chain(args.split(' '));
@@ -1097,34 +1282,21 @@ mod experimental {
                 each(owner, &config.devices, json, emit, |_, sink| {
                     let id = ids.replace(ids.get() + 1);
                     let device = Fake { id, world };
-                    let group = groups[id as usize];
-                    let power = |percent| {
-                        let info = device.power_info();
-                        let info = info.map_err(|e| e.user_message().to_owned())?;
-                        Ok(info.effective_watts_from_percentage(percent))
+                    let card = FakeCard {
+                        device,
+                        offsets: groups[id as usize].into(),
+                        lowers: Cell::default(),
+                        written: RefCell::default(),
+                        opened: Cell::default(),
+                        ordinary: [params.graphics_offset, params.memory_offset],
+                        all: targets(Request::Set {
+                            xbar_mhz: params.xbar_offset,
+                            sys_mhz: params.sys_offset,
+                            xbar_mv: params.xbar_msvdd,
+                            sys_mv: params.sys_msvdd,
+                        }),
                     };
-                    let open = || device.validate().map(|()| device);
-                    device.locked(|| {
-                        apply_one(params, sink, power, open, |power_mw, ordinary| {
-                            if group == Blocked {
-                                return Err("outside driver range".to_owned().into());
-                            }
-                            if let Err(e) = ordinary() {
-                                return Err(match group {
-                                    UNCLOSED_EARLY => GroupError {
-                                        unclosed: Some("RM close failed: x".into()),
-                                        ..format!("{e}, RM close failed: x").into()
-                                    },
-                                    _ => e.into(),
-                                });
-                            }
-                            device.log(format!("{id} group, power {power_mw:?}"));
-                            match group {
-                                Fails(reason, written) => Err(group_error(reason, written, None)),
-                                _ => Ok(vec!["xbar offset: +100MHz".into()]),
-                            }
-                        })
-                    })?
+                    device.locked(|| apply_one(params, sink, &card))?
                 })
             }));
         });
@@ -1138,7 +1310,11 @@ mod experimental {
         serde_json::from_str(document.strip_prefix("out: ").unwrap()).unwrap()
     }
 
-    fn apply_json(world: &World, args: &str, groups: &[Group]) -> (Vec<String>, Value) {
+    fn apply_json<G: Copy + Into<Offsets>>(
+        world: &World,
+        args: &str,
+        groups: &[G],
+    ) -> (Vec<String>, Value) {
         let (mut log, ok) = apply(world, &format!("{args} --json"), groups);
         let document = document(&mut log);
         assert_eq!(document["ok"], ok);
@@ -1178,7 +1354,11 @@ mod experimental {
         let args = "-y -76 -xm 5 -x 100 -ym -5 -c 200,2800 -o 150 -p 104";
         for lowers in [false, true] {
             let world = with_offset(if lowers { 856 } else { 0 });
-            let (log, document) = apply_json(&world, args, &[Written]);
+            let card = Offsets {
+                now: [0, -100],
+                ..Written.into()
+            };
+            let (log, document) = apply_json(&world, args, &[card]);
             let mut calls = vec![
                 "0 lock_gpu_clocks 200 2800",
                 "0 set_gpu_offset 150",
@@ -1331,6 +1511,327 @@ mod experimental {
                 &format!("err: error[gpu 0]: ordinary settings applied, {reason}")
             );
         }
+    }
+
+    /// XBAR goes down and SYS goes up from what `from_100` has.
+    const ORDER: &str = "-x 0 -xm 5 -y 50 -ym -5 -c 200,2860 -o 150";
+    const LOWERED: &str = "0 lowered xbar offset, xbar msvdd offset";
+    const LOCK: &str = "0 lock_gpu_clocks 200 2860";
+
+    fn rows<'a>(names: &[&'a str], status: &'a str, error: &'a str) -> Vec<Row<'a>> {
+        names.iter().map(|name| (*name, status, error)).collect()
+    }
+
+    #[test]
+    fn lowered_offsets_go_before_the_clock_lock() {
+        const X: [&str; 2] = ["xbar_offset", "xbar_msvdd"];
+        const S: [&str; 2] = ["sys_offset", "sys_msvdd"];
+        const C: [&str; 2] = ["gpu_clocks", "gpu_offset"];
+        const O: [&str; 2] = ["gpu_offset", "gpu_clocks"];
+        const SET: &str = "0 set_gpu_offset 150";
+        const GROUP: &str = "0 group, power None";
+        const BOTH: &str = "0 lowered xbar offset, xbar msvdd offset, sys offset, sys msvdd offset";
+        const SYS: &str = "0 lowered sys offset, sys msvdd offset";
+        for (now, core, calls, order) in [
+            ([100, 0], 0, vec![LOWERED, LOCK, SET, GROUP], [X, C, S]),
+            ([100, 0], 856, vec![LOWERED, SET, LOCK, GROUP], [X, O, S]),
+            ([0, 60], 0, vec![SYS, LOCK, SET, GROUP], [S, C, X]),
+            ([100, 60], 0, vec![BOTH, LOCK, SET, GROUP], [X, S, C]),
+            ([0, 50], 0, vec![LOCK, SET, GROUP], [C, X, S]),
+            ([-10, 0], 0, vec![LOCK, SET, GROUP], [C, X, S]),
+        ] {
+            let card = Offsets {
+                now,
+                ..Written.into()
+            };
+            let world = with_offset(core);
+            let (log, document) = apply_json(&world, ORDER, &[card]);
+            assert_eq!(log, locked(&calls));
+            assert_eq!(document["ok"], true);
+            assert_eq!(
+                summary(&document["gpus"][0]),
+                rows(&order.concat(), "applied", "")
+            );
+        }
+        let args = "-x 0 -y 50 -o 150";
+        let (log, _) = apply_json(&World::default(), args, &[from_100(Written, Written)]);
+        assert_eq!(log, locked(&[SET, GROUP]), "nothing to protect without -c");
+
+        let (log, ok) = apply(&World::default(), ORDER, &[from_100(Written, Written)]);
+        assert!(ok);
+        assert_eq!(
+            log[2..],
+            [
+                LOWERED,
+                "out: xbar offset: +0MHz",
+                "out: xbar msvdd offset: +5mV",
+                LOCK,
+                "out: clocks: 200-2860MHz",
+                SET,
+                "out: gpu offset: +150MHz",
+                GROUP,
+                "out: sys offset: +50MHz",
+                "out: sys msvdd offset: -5mV",
+                "0 unlocked",
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_is_lowered_if_the_rest_cannot_be_set() {
+        let blocked = from_100(Written, Blocked);
+        let (log, document) = apply_json(&World::default(), ORDER, &[blocked]);
+        assert_eq!(log, locked(&[]));
+        let mut expected = group("failed", "outside driver range");
+        expected.extend(rows(&["gpu_clocks", "gpu_offset"], "skipped", ""));
+        assert_eq!(summary(&document["gpus"][0]), expected);
+
+        let world = fail(&[(0, "validate", NvmlError::NotSupported)]);
+        let (log, document) = apply_json(&world, ORDER, &[from_100(Written, Written)]);
+        assert_eq!(log, locked(&[]));
+        assert_eq!(document["gpus"][0]["results"], json!([]));
+        assert_eq!(document["gpus"][0]["error_kind"], "unsupported");
+    }
+
+    #[test]
+    fn failed_lowering_leaves_the_clock_lock_alone() {
+        let uncertain = "SET outcome uncertain: x, the offsets may have been written";
+        let unclosed = "offsets verified, RM close failed: x, skipping the other settings";
+        for (first, status, error, gpu_error) in [
+            (UNSENT, "failed", "SET not submitted: x", None),
+            (UNCERTAIN, "failed", uncertain, None),
+            (UNCLOSED, "applied", "", Some(unclosed)),
+        ] {
+            let world = World::default();
+            let (log, document) = apply_json(&world, ORDER, &[from_100(first, Written)]);
+            assert_eq!(log, locked(&[LOWERED]));
+            assert!(world.record(0).is_none());
+            assert_eq!(document["ok"], false);
+            let gpu = &document["gpus"][0];
+            let others = ["gpu_clocks", "gpu_offset", "sys_offset", "sys_msvdd"];
+            assert_eq!(
+                summary(gpu),
+                [
+                    rows(&["xbar_offset", "xbar_msvdd"], status, error),
+                    rows(&others, "skipped", "")
+                ]
+                .concat()
+            );
+            assert_eq!(gpu.get("error").and_then(Value::as_str), gpu_error);
+
+            let (log, ok) = apply(&World::default(), ORDER, &[from_100(first, Written)]);
+            assert!(!ok);
+            let Fails(reason, _) = first else {
+                unreachable!()
+            };
+            assert_eq!(
+                log[2..],
+                [
+                    LOWERED,
+                    "0 unlocked",
+                    &format!("err: error[gpu 0]: {reason}, skipping the other settings"),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn failure_after_the_lowering_keeps_its_result() {
+        const XBAR: [&str; 2] = ["xbar_offset", "xbar_msvdd"];
+        const SYS: [&str; 2] = ["sys_offset", "sys_msvdd"];
+        const ORDINARY: [&str; 2] = ["gpu_clocks", "gpu_offset"];
+        let world = || fail(&[(0, "lock_gpu_clocks", NvmlError::InvalidArgument)]);
+        let card = from_100(Written, Written);
+        let (log, document) = apply_json(&world(), ORDER, &[card]);
+        assert_eq!(log, locked(&[LOWERED, LOCK]));
+        let gpu = &document["gpus"][0];
+        assert_eq!(
+            summary(gpu),
+            [
+                rows(&XBAR, "applied", ""),
+                rows(&["gpu_clocks"], "failed", "invalid argument"),
+                rows(&["gpu_offset"], "skipped", ""),
+                rows(&SYS, "skipped", ""),
+            ]
+            .concat()
+        );
+        assert!(gpu.get("error").is_none());
+        let (log, _) = apply(&world(), ORDER, &[card]);
+        assert_eq!(
+            log.last().unwrap(),
+            "err: error[gpu 0]: lowered offsets applied, error[clocks]: invalid argument, \
+             skipping the other experimental offsets"
+        );
+        let (log, _) = apply(&world(), "-x 0 -c 200,2860", &[card]);
+        assert_eq!(
+            log.last().unwrap(),
+            "err: error[gpu 0]: lowered offsets applied, error[clocks]: invalid argument"
+        );
+
+        let uncertain = "SET outcome uncertain: x, the offsets may have been written";
+        let done = "lowered offsets and ordinary settings applied";
+        for (last, runs, status, error, prefix) in [
+            (
+                NoPlan,
+                false,
+                "failed",
+                "outside driver range",
+                "lowered offsets applied",
+            ),
+            (UNSENT, true, "failed", "SET not submitted: x", done),
+            (UNCERTAIN, true, "failed", uncertain, done),
+            (UNCLOSED, true, "applied", "", done),
+        ] {
+            let card = from_100(Written, last);
+            let (log, document) = apply_json(&World::default(), ORDER, &[card]);
+            assert_eq!(log.contains(&LOCK.to_owned()), runs);
+            let gpu = &document["gpus"][0];
+            let group = rows(&SYS, status, error);
+            let rest = if runs {
+                [rows(&ORDINARY, "applied", ""), group]
+            } else {
+                [group, rows(&ORDINARY, "skipped", "")]
+            };
+            let expected = [rows(&XBAR, "applied", ""), rest.concat()].concat();
+            assert_eq!(summary(gpu), expected);
+            assert_eq!(gpu.get("error").is_some(), last == UNCLOSED);
+            let (log, _) = apply(&World::default(), ORDER, &[card]);
+            let text = log.last().unwrap();
+            assert!(
+                text.starts_with(&format!("err: error[gpu 0]: {prefix}, ")),
+                "{text}"
+            );
+
+            // Without another offset to name, the error is one of the GPU.
+            let (_, document) = apply_json(&World::default(), "-x 0 -c 200,2860", &[card]);
+            let gpu = &document["gpus"][0];
+            let clocks = if runs { "applied" } else { "skipped" };
+            assert_eq!(
+                summary(gpu),
+                [("xbar_offset", "applied", ""), ("gpu_clocks", clocks, "")]
+            );
+            assert!(gpu["error"].as_str().unwrap().starts_with(prefix));
+        }
+
+        let card = Offsets {
+            opens_once: true,
+            ..from_100(Written, Written)
+        };
+        let (log, document) = apply_json(&World::default(), ORDER, &[card]);
+        assert_eq!(log, locked(&[LOWERED]));
+        let gpu = &document["gpus"][0];
+        let skipped = [rows(&ORDINARY, "skipped", ""), rows(&SYS, "skipped", "")].concat();
+        assert_eq!(summary(gpu), [rows(&XBAR, "applied", ""), skipped].concat());
+        assert_eq!(
+            gpu["error"],
+            "lowered offsets applied, gpu lost, reset required"
+        );
+    }
+
+    #[test]
+    fn lost_lowering_is_not_reported_as_applied() {
+        let lost_text = "the lowered offsets changed after they were written";
+        let maybe = format!("{lost_text}, the offsets may have been written");
+        let during = format!("ordinary settings applied, SET not submitted: x, {lost_text}");
+        let unclosed = format!("{lost_text}, RM close failed: x");
+        // The last column is the error of the GPU if only lowered offsets are requested.
+        for (lost, last, runs, text, gpu_error) in [
+            (Lost::Before, Written, false, lost_text, None),
+            (Lost::Unreadable, Written, false, lost_text, None),
+            (
+                Lost::Before,
+                UNCLOSED_EARLY,
+                false,
+                &unclosed,
+                Some("RM close failed: x"),
+            ),
+            (
+                Lost::During,
+                UNSENT,
+                true,
+                &during,
+                Some("ordinary settings applied, SET not submitted: x"),
+            ),
+        ] {
+            let card = Offsets {
+                lost: Some(lost),
+                ..from_100(Written, last)
+            };
+            for (args, gpu_error) in [(ORDER, None), ("-x 0 -c 200,2860", gpu_error)] {
+                let (log, document) = apply_json(&World::default(), args, &[card]);
+                assert_eq!(log.contains(&LOCK.to_owned()), runs);
+                assert_eq!(document["ok"], false);
+                let gpu = &document["gpus"][0];
+                let rows = summary(gpu);
+                assert_eq!(rows[0], ("xbar_offset", "failed", &*maybe));
+                let lock = rows.iter().find(|r| r.0 == "gpu_clocks").unwrap();
+                assert_eq!(lock.1, if runs { "applied" } else { "skipped" });
+                assert_eq!(gpu.get("error").and_then(Value::as_str), gpu_error);
+
+                let (log, ok) = apply(&World::default(), args, &[card]);
+                assert!(!ok);
+                assert_eq!(log.last().unwrap(), &format!("err: error[gpu 0]: {text}"));
+            }
+        }
+    }
+
+    #[test]
+    fn offset_raised_by_another_program_stops_before_the_clock_lock() {
+        let error = "an XBAR or SYS offset rose during the command";
+        let raised = |now| Offsets {
+            raised: true,
+            now,
+            ..Written.into()
+        };
+        let ordinary = rows(&["gpu_clocks", "gpu_offset"], "skipped", "");
+        let args = "-x 0 -y 50 -c 200,2860 -o 150";
+        let (log, document) = apply_json(&World::default(), args, &[raised([0; 2])]);
+        assert_eq!(log, locked(&[]));
+        let failed = rows(&["xbar_offset", "sys_offset"], "failed", error);
+        assert_eq!(
+            summary(&document["gpus"][0]),
+            [failed, ordinary.clone()].concat()
+        );
+
+        let (log, document) = apply_json(&World::default(), args, &[raised([100, 0])]);
+        assert_eq!(log, locked(&["0 lowered xbar offset"]));
+        let gpu = &document["gpus"][0];
+        let xbar = rows(&["xbar_offset"], "applied", "");
+        let sys = rows(&["sys_offset"], "failed", error);
+        assert_eq!(summary(gpu), [xbar, sys, ordinary].concat());
+        assert!(gpu.get("error").is_none());
+        let (log, _) = apply(&World::default(), args, &[raised([100, 0])]);
+        assert_eq!(
+            log.last().unwrap(),
+            &format!("err: error[gpu 0]: lowered offsets applied, {error}")
+        );
+
+        let (_, document) = apply_json(&World::default(), "-x 0 -o 5", &[raised([0; 2])]);
+        assert_eq!(document["ok"], true, "nothing to protect without -c");
+    }
+
+    #[test]
+    fn each_gpu_has_its_own_order() {
+        let cards = [from_100(Written, Written), Written.into()];
+        let args = "-d all -x 0 -c 200,2860";
+        let (_, document) = apply_json(&World::default(), args, &cards);
+        for (gpu, order) in [
+            (0, ["xbar_offset", "gpu_clocks"]),
+            (1, ["gpu_clocks", "xbar_offset"]),
+        ] {
+            assert_eq!(summary(&document["gpus"][gpu]), rows(&order, "applied", ""));
+        }
+        let cards = [from_100(UNCERTAIN, Written), from_100(Written, Written)];
+        let (_, document) = apply_json(&World::default(), args, &cards);
+        assert_eq!(document["ok"], false);
+        assert_eq!(
+            summary(&document["gpus"][0])[1],
+            ("gpu_clocks", "skipped", "")
+        );
+        assert_eq!(
+            summary(&document["gpus"][1]),
+            rows(&["xbar_offset", "gpu_clocks"], "applied", "")
+        );
     }
 
     #[test]
@@ -1554,6 +2055,15 @@ mod experimental {
 
     /// The mock has a graphics offset of 856. Scenario 18 has no valid power limits.
     fn preview(scenario: u32, args: &str, blocked: &[u32]) -> (Vec<String>, bool) {
+        preview_from([0; 2], scenario, args, blocked)
+    }
+
+    fn preview_from(
+        now: [i32; 2],
+        scenario: u32,
+        args: &str,
+        blocked: &[u32],
+    ) -> (Vec<String>, bool) {
         let args = format!("nvoc --experimental {args} --dry-run");
         let config = cli::Config::try_from_iter(args.split(' ')).unwrap();
         let Operation::Overclock(params) = &config.operation else {
@@ -1563,7 +2073,7 @@ mod experimental {
         let mut result = None;
         Installed::with_fixture(scenario, |owner| {
             let calls = Cell::new(0);
-            let plan = |_: rm::Selected<'_>, _| {
+            let plan = |_: rm::Selected<'_>, request| {
                 if blocked.contains(&calls.replace(calls.get() + 1)) {
                     return Err(GroupError {
                         preview: Some("the plan".into()),
@@ -1571,8 +2081,13 @@ mod experimental {
                     });
                 }
                 Ok(Preview {
-                    text: "the plan".into(),
-                    targets: Vec::new(),
+                    lines: targets(request)
+                        .iter()
+                        .map(|s| format!("{} plan", s.label()))
+                        .collect(),
+                    summary: "the plan".into(),
+                    targets: targets(request),
+                    lowered: lowered(request, now),
                 })
             };
             result = Some(finish(&world, params.json, |json, emit| {
@@ -1596,6 +2111,43 @@ mod experimental {
                 summary(&document["gpus"][0]),
                 [first, second, "xbar_offset"].map(|setting| (setting, "preview", ""))
             );
+        }
+    }
+
+    #[test]
+    fn dry_run_shows_lowered_offsets_first() {
+        let xbar = ["xbar offset plan", "xbar msvdd offset plan"];
+        let sys = ["sys offset plan", "sys msvdd offset plan"];
+        let clocks = ["clocks: 200-2860MHz (dry run)"];
+        for (now, args, order) in [
+            ([100, 0], "-c 200,2860", [&xbar[..], &clocks, &sys]),
+            ([0, 60], "-c 200,2860", [&sys, &clocks, &xbar]),
+            ([100, 60], "-c 200,2860", [&xbar, &sys, &clocks]),
+            ([0, 50], "-c 200,2860", [&clocks, &xbar, &sys]),
+            ([0, 60], "", [&[], &xbar, &sys]),
+        ] {
+            let args = format!("-x 0 -xm 5 -y 50 -ym -5 {args}");
+            let (log, ok) = preview_from(now, 0, args.trim_end(), &[]);
+            assert!(ok);
+            let order = order.concat();
+            let lines = order.iter().chain([&"the plan"]);
+            let expected: Vec<_> = lines.map(|l| format!("out: {l}")).collect();
+            assert_eq!(log[1..], expected);
+
+            let args = format!("{} --json", args.trim_end());
+            let (mut log, ok) = preview_from(now, 0, &args, &[]);
+            assert!(ok);
+            let document = document(&mut log);
+            let summary = summary(&document["gpus"][0]);
+            let names = order.iter().map(|line| match *line {
+                "xbar offset plan" => "xbar_offset",
+                "xbar msvdd offset plan" => "xbar_msvdd",
+                "sys offset plan" => "sys_offset",
+                "sys msvdd offset plan" => "sys_msvdd",
+                _ => "gpu_clocks",
+            });
+            let expected: Vec<_> = names.map(|name| (name, "preview", "")).collect();
+            assert_eq!(summary, expected);
         }
     }
 
@@ -1627,8 +2179,9 @@ mod experimental {
                 "out: gpu 0: Mock GPU",
                 "err: error[gpu 0]: the plan\nwrite unavailable: unrecognized",
                 "out: gpu 1: Mock GPU",
-                "out: the plan",
                 "out: gpu offset: +5MHz (dry run)",
+                "out: xbar offset plan",
+                "out: the plan",
             ]
         );
     }
@@ -1655,8 +2208,9 @@ mod experimental {
             log,
             [
                 "out: gpu 0: Mock GPU".into(),
-                "out: the plan".into(),
                 "out: gpu offset: +5MHz (dry run)".into(),
+                "out: xbar offset plan".into(),
+                "out: the plan".into(),
                 format!("err: error[gpu 0]: {error}"),
             ]
         );
