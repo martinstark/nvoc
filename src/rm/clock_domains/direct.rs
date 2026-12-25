@@ -25,6 +25,9 @@ impl VoltageSupport {
     }
 }
 
+/// The voltage offsets that nvoc writes, on either domain. The driver reports no range.
+const MSVDD_RANGE_MV: (i32, i32) = (-50, 50);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field {
     Frequency,
@@ -133,7 +136,7 @@ impl Plan {
 }
 
 impl Snapshot {
-    pub(in crate::rm) fn live_plan(&self, request: Request) -> Result<Plan, String> {
+    fn voltage_support(&self) -> VoltageSupport {
         // Model evidence and the wire layout are independent requirements.
         // Never try another rail if the driver rejects this one.
         let expected_layout = self.profile == ControlLayout::V35
@@ -143,8 +146,17 @@ impl Snapshot {
                 .iter()
                 .map(|d| d.id)
                 .eq([0, 1, 4, 2, 20, 19, 21, 6, 3].map(Some));
+        VoltageSupport([msvdd_field(self.pci_id).is_some() && expected_layout; 2])
+    }
+
+    /// The limits of a voltage request. None if this card blocks one.
+    pub(crate) fn msvdd_range_mv(&self) -> Option<(i32, i32)> {
+        (self.voltage_support().0 == [true; 2]).then_some(MSVDD_RANGE_MV)
+    }
+
+    pub(in crate::rm) fn live_plan(&self, request: Request) -> Result<Plan, String> {
         let mapped = msvdd_field(self.pci_id).is_some();
-        let mut plan = self.plan(request, VoltageSupport([mapped && expected_layout; 2]))?;
+        let mut plan = self.plan(request, self.voltage_support())?;
         if let Some(message) = &mut plan.blocker {
             match self.pci_id {
                 Some(_) if mapped => message.push_str(" (unexpected domain layout)"),
@@ -265,7 +277,7 @@ impl Snapshot {
                         format!("{name} msvdd"),
                         "mV",
                         current.msvdd_request_uv,
-                        (-50, 50),
+                        MSVDD_RANGE_MV,
                         "nvoc policy",
                     ),
                 };

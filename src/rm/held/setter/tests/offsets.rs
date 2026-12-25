@@ -789,6 +789,48 @@ fn desktop_5090_voltage_is_model_based_and_rechecked_before_set() {
 }
 
 #[test]
+fn info_has_the_voltage_limits_of_a_write() {
+    use crate::rm::Request;
+    for (pci_id, swapped, writable) in [
+        (Some(0x2b85_10de), false, true),
+        (Some(0x2d05_10de), false, true),
+        (Some(0x2b85_10de), true, false),
+        (Some(0x2d19_10de), false, false),
+        (None, false, false),
+    ] {
+        let (mut held, _, _) = live_fixture(|s| {
+            s.pci_id = pci_id;
+            if swapped {
+                put(&mut s.info, 0x30 + 0x180 + 4, 4);
+                put(&mut s.info, 0x30 + 3 * 0x180 + 4, 2);
+            }
+        });
+        let snapshot = held.checked_snapshot().unwrap();
+        held.device.pci_id = pci_id;
+        let info = clock_domains::read_offsets(&held.device).unwrap();
+        for (index, domain) in info.into_iter().enumerate() {
+            let accepts = |mv| {
+                let mv = [0, 1].map(|i| (i == index).then_some(mv));
+                let request = Request::Set {
+                    xbar_mhz: None,
+                    sys_mhz: None,
+                    xbar_mv: mv[0],
+                    sys_mv: mv[1],
+                };
+                let plan = snapshot.live_plan(request);
+                plan.and_then(Plan::writable).is_ok()
+            };
+            let range = domain.unwrap().msvdd_range_mv;
+            assert_eq!(range.is_some(), writable, "{pci_id:x?}");
+            let (min, max) = range.unwrap_or((0, 0));
+            assert_eq!([min, max].map(accepts), [writable; 2]);
+            assert_eq!([min - 1, max + 1].map(accepts), [false; 2]);
+        }
+        held.close().unwrap();
+    }
+}
+
+#[test]
 fn desktop_msvdd_apply_and_reset_preserve_the_other_rail() {
     use crate::rm::Request;
     let request = Request::Set {

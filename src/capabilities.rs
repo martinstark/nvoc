@@ -17,6 +17,8 @@ const FEATURES: &[&str] = &[
     "info.experimental_ranges",
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     "info.gpu_clock_lock",
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    "info.msvdd_ranges",
     "info.offset_ranges",
     "reset.json",
 ];
@@ -70,6 +72,7 @@ mod tests {
             "experimental.offsets",
             "info.experimental_ranges",
             "info.gpu_clock_lock",
+            "info.msvdd_ranges",
         ] {
             assert_eq!(
                 FEATURES.contains(&feature),

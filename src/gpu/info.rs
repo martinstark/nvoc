@@ -28,7 +28,9 @@ pub struct GpuInfoSnapshot {
     pub sys_offset_mhz: Option<f64>,
     pub sys_offset_range_mhz: Option<(i32, i32)>,
     pub xbar_msvdd_offset_mv: Option<f64>,
+    pub xbar_msvdd_offset_range_mv: Option<(i32, i32)>,
     pub sys_msvdd_offset_mv: Option<f64>,
+    pub sys_msvdd_offset_range_mv: Option<(i32, i32)>,
     pub temp_c: Option<u32>,
     pub power_w: Option<u32>,
     pub power_limit_w: Option<u32>,
@@ -56,7 +58,9 @@ impl GpuInfoSnapshot {
         self.sys_offset_mhz = sys.map(mhz);
         self.sys_offset_range_mhz = sys.and_then(|v| v.range_mhz);
         self.xbar_msvdd_offset_mv = xbar.and_then(mv);
+        self.xbar_msvdd_offset_range_mv = xbar.and_then(|v| v.msvdd_range_mv);
         self.sys_msvdd_offset_mv = sys.and_then(mv);
+        self.sys_msvdd_offset_range_mv = sys.and_then(|v| v.msvdd_range_mv);
     }
 }
 
@@ -109,7 +113,9 @@ pub fn collect_gpu_info(device: NvmlDevice, index: u32) -> Result<GpuInfoSnapsho
         sys_offset_mhz: None,
         sys_offset_range_mhz: None,
         xbar_msvdd_offset_mv: None,
+        xbar_msvdd_offset_range_mv: None,
         sys_msvdd_offset_mv: None,
+        sys_msvdd_offset_range_mv: None,
         temp_c: device_get_temperature(device).ok(),
         power_w: get_power_usage_watts(device).ok(),
         power_limit_w: power.as_ref().map(|p| p.limit_watts),
@@ -166,7 +172,8 @@ pub fn render_json_with_advanced(
         concat!(
             r#","xbar_offset_mhz":{},"xbar_offset_min_mhz":{},"xbar_offset_max_mhz":{}"#,
             r#","sys_offset_mhz":{},"sys_offset_min_mhz":{},"sys_offset_max_mhz":{}"#,
-            r#","xbar_msvdd_offset_mv":{},"sys_msvdd_offset_mv":{}"#
+            r#","xbar_msvdd_offset_mv":{},"xbar_msvdd_offset_min_mv":{},"xbar_msvdd_offset_max_mv":{}"#,
+            r#","sys_msvdd_offset_mv":{},"sys_msvdd_offset_min_mv":{},"sys_msvdd_offset_max_mv":{}"#
         ),
         json::opt_num(snap.xbar_offset_mhz),
         json::opt_num(snap.xbar_offset_range_mhz.map(|r| r.0)),
@@ -175,7 +182,11 @@ pub fn render_json_with_advanced(
         json::opt_num(snap.sys_offset_range_mhz.map(|r| r.0)),
         json::opt_num(snap.sys_offset_range_mhz.map(|r| r.1)),
         json::opt_num(snap.xbar_msvdd_offset_mv),
-        json::opt_num(snap.sys_msvdd_offset_mv)
+        json::opt_num(snap.xbar_msvdd_offset_range_mv.map(|r| r.0)),
+        json::opt_num(snap.xbar_msvdd_offset_range_mv.map(|r| r.1)),
+        json::opt_num(snap.sys_msvdd_offset_mv),
+        json::opt_num(snap.sys_msvdd_offset_range_mv.map(|r| r.0)),
+        json::opt_num(snap.sys_msvdd_offset_range_mv.map(|r| r.1))
     );
     if let Some(advanced) = advanced {
         fields.push_str(",\"advanced\":");
@@ -265,6 +276,10 @@ mod tests {
                 ("sys_offset_min_mhz", -900.0),
                 ("sys_offset_max_mhz", 950.0),
                 ("xbar_msvdd_offset_mv", 0.125),
+                ("xbar_msvdd_offset_min_mv", -50.0),
+                ("xbar_msvdd_offset_max_mv", 50.0),
+                ("sys_msvdd_offset_min_mv", -40.0),
+                ("sys_msvdd_offset_max_mv", 45.0),
                 ("sys_msvdd_offset_mv", -2.5),
             ] {
                 assert_eq!(info[key], value);
@@ -298,7 +313,9 @@ mod tests {
             sys_offset_mhz: Some(-1.25),
             sys_offset_range_mhz: Some((-900, 950)),
             xbar_msvdd_offset_mv: Some(0.125),
+            xbar_msvdd_offset_range_mv: Some((-50, 50)),
             sys_msvdd_offset_mv: Some(-2.5),
+            sys_msvdd_offset_range_mv: Some((-40, 45)),
             temp_c: Some(51),
             power_w: Some(39),
             power_limit_w: Some(600),
@@ -326,7 +343,9 @@ mod tests {
             sys_offset_mhz: None,
             sys_offset_range_mhz: None,
             xbar_msvdd_offset_mv: None,
+            xbar_msvdd_offset_range_mv: None,
             sys_msvdd_offset_mv: None,
+            sys_msvdd_offset_range_mv: None,
             temp_c: None,
             power_w: None,
             power_limit_w: None,
@@ -339,13 +358,14 @@ mod tests {
 
     #[test]
     fn domains_reach_their_own_keys() {
-        let domain = |khz, uv, range_mhz| {
+        let domain = |khz, uv: Option<i32>, range_mhz| {
             Some(Configured {
                 offsets: Offsets {
                     frequency_khz: khz,
                     msvdd_request_uv: uv,
                 },
                 range_mhz,
+                msvdd_range_mv: uv.map(|uv| (-50, uv / 1000)),
             })
         };
         let xbar = domain(100_000, Some(5000), Some((-1000, 1000)));
@@ -353,11 +373,11 @@ mod tests {
         for (domains, expected) in [
             (
                 [xbar, sys],
-                json!([100.0, -1000, 1000, 5.0, -1.25, 0, 0, null]),
+                json!([100.0, -1000, 1000, 5.0, -50, 5, -1.25, 0, 0, null, null, null]),
             ),
             (
                 [None, xbar],
-                json!([null, null, null, null, 100.0, -1000, 1000, 5.0]),
+                json!([null, null, null, null, null, null, 100.0, -1000, 1000, 5.0, -50, 5]),
             ),
         ] {
             let mut snap = empty_snapshot(0);
@@ -372,6 +392,8 @@ mod tests {
                         "offset_min_mhz",
                         "offset_max_mhz",
                         "msvdd_offset_mv",
+                        "msvdd_offset_min_mv",
+                        "msvdd_offset_max_mv",
                     ]
                     .map(|field| doc.get(format!("{name}_{field}")).unwrap().clone())
                 })
