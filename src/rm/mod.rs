@@ -15,7 +15,7 @@ mod notifications;
 mod probe;
 pub(crate) use probe::nvml_owner::{Installed, Selected};
 pub(crate) mod preview;
-pub(crate) use clock_domains::direct::Request;
+pub(crate) use clock_domains::direct::{GroupError, Request, Written};
 pub(crate) use clock_domains::{configured_offsets, discover, Snapshot};
 pub(crate) use error::RmError;
 pub(crate) use held::setter::live::set_offset;

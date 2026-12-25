@@ -1020,3 +1020,665 @@ mod clock_record {
         }
     }
 }
+
+/// XBAR and SYS next to the fake GPUs. Real parts are `each` with the mock NVML library,
+/// `apply_one`, `reset_one` and `preview_with`. The group itself is only pretended to be written:
+/// `src/rm` tests that part.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod experimental {
+    use super::*;
+    use crate::gpu::experimental::{
+        apply_one, each, preview_with, reset_each, reset_one, with_cleanup,
+    };
+    use crate::gpu::outcome::{Domain, Setting};
+    use crate::rm::{preview::Preview, GroupError, Installed, Written};
+    use std::cell::Cell;
+
+    /// What happens to the group. Only `Blocked` and `NoPlan` stop before the ordinary settings.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Group {
+        Written,
+        NoPlan,
+        Blocked,
+        Fails(&'static str, Written),
+    }
+    use Group::*;
+
+    const UNSENT: Group = Fails("SET not submitted: x", Written::No);
+    const UNCERTAIN: Group = Fails("SET outcome uncertain: x", Written::Unknown);
+    const UNCLOSED: Group = Fails("offsets verified, RM close failed: x", Written::Yes);
+
+    /// Not closed after an ordinary setting failed, which `set_offset` adds to its error.
+    const UNCLOSED_EARLY: Group = Fails("RM close failed: x", Written::No);
+
+    fn group_error(reason: &str, written: Written, targets: Option<Vec<Setting>>) -> GroupError {
+        GroupError {
+            targets,
+            written,
+            ..reason.to_owned().into()
+        }
+    }
+
+    /// Returns the log, and whether the exit code is 0.
+    fn finish(
+        world: &World,
+        json: bool,
+        run: impl FnOnce(Option<&mut Vec<GpuResult>>, &dyn Fn(Line)) -> Result<(), AppError>,
+    ) -> (Vec<String>, bool) {
+        let emit = |line| {
+            world.log.borrow_mut().push(match line {
+                Line::Out(text) => format!("out: {text}"),
+                Line::Err(text) => format!("err: {text}"),
+            })
+        };
+        let mut gpus = Vec::new();
+        let result = run(json.then_some(&mut gpus), &emit);
+        let ok = if json {
+            finish_json(false, &gpus, result, &emit).is_ok()
+        } else {
+            result.is_ok()
+        };
+        (world.log.take(), ok)
+    }
+
+    /// `groups` has one entry for each GPU of the mock that `args` selects, from 0.
+    fn apply(world: &World, args: &str, groups: &[Group]) -> (Vec<String>, bool) {
+        let args = ["nvoc", "--experimental"]
+            .into_iter()
+            .chain(args.split(' '));
+        let config = cli::Config::try_from_iter(args).unwrap();
+        let Operation::Overclock(params) = &config.operation else {
+            unreachable!()
+        };
+        let mut result = None;
+        Installed::with_fixture(0, |owner| {
+            let ids = Cell::new(0);
+            result = Some(finish(world, params.json, |json, emit| {
+                each(owner, &config.devices, json, emit, |_, sink| {
+                    let id = ids.replace(ids.get() + 1);
+                    let device = Fake { id, world };
+                    let group = groups[id as usize];
+                    let power = |percent| {
+                        let info = device.power_info();
+                        let info = info.map_err(|e| e.user_message().to_owned())?;
+                        Ok(info.effective_watts_from_percentage(percent))
+                    };
+                    let open = || device.validate().map(|()| device);
+                    device.locked(|| {
+                        apply_one(params, sink, power, open, |power_mw, ordinary| {
+                            if group == Blocked {
+                                return Err("outside driver range".to_owned().into());
+                            }
+                            if let Err(e) = ordinary() {
+                                return Err(match group {
+                                    UNCLOSED_EARLY => GroupError {
+                                        unclosed: Some("RM close failed: x".into()),
+                                        ..format!("{e}, RM close failed: x").into()
+                                    },
+                                    _ => e.into(),
+                                });
+                            }
+                            device.log(format!("{id} group, power {power_mw:?}"));
+                            match group {
+                                Fails(reason, written) => Err(group_error(reason, written, None)),
+                                _ => Ok(vec!["xbar offset: +100MHz".into()]),
+                            }
+                        })
+                    })?
+                })
+            }));
+        });
+        result.unwrap()
+    }
+
+    fn document(log: &mut Vec<String>) -> Value {
+        let document = log.pop().unwrap();
+        let is_line = |e: &String| e.starts_with("out: ") || e.starts_with("err: ");
+        assert!(!log.iter().any(is_line), "more than one line: {log:?}");
+        serde_json::from_str(document.strip_prefix("out: ").unwrap()).unwrap()
+    }
+
+    fn apply_json(world: &World, args: &str, groups: &[Group]) -> (Vec<String>, Value) {
+        let (mut log, ok) = apply(world, &format!("{args} --json"), groups);
+        let document = document(&mut log);
+        assert_eq!(document["ok"], ok);
+        (log, document)
+    }
+
+    type Row<'a> = (&'a str, &'a str, &'a str);
+
+    /// `(setting, status, error)` of each result.
+    fn summary(gpu: &Value) -> Vec<Row<'_>> {
+        fn text<'a>(result: &'a Value, key: &str) -> &'a str {
+            result.get(key).map_or("", |v| v.as_str().unwrap())
+        }
+        let results = gpu["results"].as_array().unwrap().iter();
+        results
+            .map(|r| (text(r, "setting"), text(r, "status"), text(r, "error")))
+            .collect()
+    }
+
+    const MIXED: &str = "-x 100 -xm 5 -y 0 -ym -5 -c 200,2800 -o 150";
+    const GROUP: [&str; 4] = ["xbar_offset", "xbar_msvdd", "sys_offset", "sys_msvdd"];
+
+    fn group(status: &'static str, error: &'static str) -> Vec<Row<'static>> {
+        GROUP.map(|setting| (setting, status, error)).to_vec()
+    }
+
+    fn with_group<'a>(
+        ordinary: &[Row<'a>],
+        status: &'static str,
+        error: &'static str,
+    ) -> Vec<Row<'a>> {
+        [ordinary, &group(status, error)].concat()
+    }
+
+    #[test]
+    fn apply_success() {
+        let args = "-y -76 -xm 5 -x 100 -ym -5 -c 200,2800 -o 150 -p 104";
+        for lowers in [false, true] {
+            let world = with_offset(if lowers { 856 } else { 0 });
+            let (log, document) = apply_json(&world, args, &[Written]);
+            let mut calls = vec![
+                "0 lock_gpu_clocks 200 2800",
+                "0 set_gpu_offset 150",
+                "0 set_power_limit 598000",
+                "0 group, power Some(598000)",
+            ];
+            let mut results = vec![
+                json!({"setting": "gpu_clocks", "status": "applied",
+                    "requested_min_mhz": 200, "requested_max_mhz": 2800}),
+                json!({"setting": "gpu_offset", "status": "applied", "requested_mhz": 150}),
+                json!({"setting": "power_limit", "status": "applied",
+                    "requested_percent": 104, "actual_w": 598}),
+                json!({"setting": "xbar_offset", "status": "applied", "requested_mhz": 100}),
+                json!({"setting": "xbar_msvdd", "status": "applied", "requested_mv": 5}),
+                json!({"setting": "sys_offset", "status": "applied", "requested_mhz": -76}),
+                json!({"setting": "sys_msvdd", "status": "applied", "requested_mv": -5}),
+            ];
+            if lowers {
+                calls.swap(0, 1);
+                results.swap(0, 1);
+            }
+            assert_eq!(log, locked(&calls));
+            assert_eq!(
+                document,
+                json!({"dry_run": false, "ok": true, "gpus": [{"index": 0,
+                    "uuid": "GPU-12345678-1234-1234-1234-123456789abd", "results": results}]})
+            );
+        }
+        let (log, ok) = apply(&World::default(), "-x 100 -o 150", &[Written]);
+        assert!(ok);
+        assert_eq!(
+            log,
+            [
+                "out: gpu 0: Mock GPU",
+                "0 locked",
+                "0 set_gpu_offset 150",
+                "out: gpu offset: +150MHz",
+                "0 group, power None",
+                "out: xbar offset: +100MHz",
+                "0 unlocked",
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_of_the_group_alone_needs_no_ordinary_device() {
+        let world = fail(&[(0, "validate", NvmlError::NotSupported)]);
+        let (log, document) = apply_json(&world, "-x 100", &[Written]);
+        assert_eq!(log, locked(&["0 group, power None"]));
+        assert_eq!(
+            summary(&document["gpus"][0]),
+            [("xbar_offset", "applied", "")]
+        );
+    }
+
+    #[test]
+    fn blocked_plan_writes_nothing() {
+        let (log, document) = apply_json(&World::default(), MIXED, &[Blocked]);
+        assert_eq!(log, locked(&[]));
+        let mut expected = group("failed", "outside driver range");
+        expected.extend([("gpu_clocks", "skipped", ""), ("gpu_offset", "skipped", "")]);
+        assert_eq!(summary(&document["gpus"][0]), expected);
+        assert!(document["gpus"][0].get("error").is_none());
+
+        let (log, ok) = apply(&World::default(), MIXED, &[Blocked]);
+        assert!(!ok);
+        assert_eq!(log[3..], ["err: error[gpu 0]: outside driver range"]);
+    }
+
+    #[test]
+    fn ordinary_failure_skips_the_group() {
+        let world = || fail(&[(0, "lock_gpu_clocks", NvmlError::InvalidArgument)]);
+        let (log, document) = apply_json(&world(), MIXED, &[Written]);
+        assert_eq!(log, locked(&["0 lock_gpu_clocks 200 2800"]));
+        let ordinary = [
+            ("gpu_clocks", "failed", "invalid argument"),
+            ("gpu_offset", "skipped", ""),
+        ];
+        assert_eq!(
+            summary(&document["gpus"][0]),
+            with_group(&ordinary, "skipped", "")
+        );
+        assert!(document["gpus"][0].get("error").is_none());
+
+        let (log, ok) = apply(&world(), MIXED, &[Written]);
+        assert!(!ok);
+        assert_eq!(
+            log[4..],
+            ["err: error[gpu 0]: error[clocks]: invalid argument, skipping experimental offsets"]
+        );
+    }
+
+    #[test]
+    fn close_failure_after_an_ordinary_failure_is_an_error_of_the_gpu() {
+        let world = || fail(&[(0, "set_gpu_offset", NvmlError::InvalidArgument)]);
+        let args = "-x 100 -o 150";
+        let (_, document) = apply_json(&world(), args, &[UNCLOSED_EARLY]);
+        let gpu = &document["gpus"][0];
+        assert_eq!(
+            summary(gpu),
+            [
+                ("gpu_offset", "failed", "invalid argument"),
+                ("xbar_offset", "skipped", ""),
+            ]
+        );
+        assert_eq!(gpu["error"], "RM close failed: x");
+        assert_eq!(gpu["error_kind"], "other");
+
+        let (log, ok) = apply(&world(), args, &[UNCLOSED_EARLY]);
+        assert!(!ok);
+        assert_eq!(
+            log.last().unwrap(),
+            "err: error[gpu 0]: error[gpu offset]: invalid argument, \
+             skipping experimental offsets, RM close failed: x"
+        );
+    }
+
+    #[test]
+    fn group_failure_keeps_the_applied_settings() {
+        let ordinary = [("gpu_clocks", "applied", ""), ("gpu_offset", "applied", "")];
+        for (outcome, status, error, gpu_error) in [
+            (UNSENT, "failed", "SET not submitted: x", None),
+            (
+                UNCERTAIN,
+                "failed",
+                "SET outcome uncertain: x, the offsets may have been written",
+                None,
+            ),
+            (
+                UNCLOSED,
+                "applied",
+                "",
+                Some("ordinary settings applied, offsets verified, RM close failed: x"),
+            ),
+        ] {
+            let (_, document) = apply_json(&World::default(), MIXED, &[outcome]);
+            assert_eq!(document["ok"], false);
+            let gpu = &document["gpus"][0];
+            assert_eq!(summary(gpu), with_group(&ordinary, status, error));
+            assert_eq!(gpu.get("error").and_then(Value::as_str), gpu_error);
+            assert_eq!(gpu.get("error_kind").is_some(), gpu_error.is_some());
+
+            let (log, ok) = apply(&World::default(), MIXED, &[outcome]);
+            assert!(!ok);
+            let Fails(reason, _) = outcome else {
+                unreachable!()
+            };
+            assert_eq!(
+                log.last().unwrap(),
+                &format!("err: error[gpu 0]: ordinary settings applied, {reason}")
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_power_limits_stop_everything() {
+        let world = fail(&[(0, "power_info", NvmlError::Timeout)]);
+        let (log, document) = apply_json(&world, "-x 1 -o 5 -p 90", &[Written]);
+        assert_eq!(log, locked(&[]));
+        assert_eq!(
+            summary(&document["gpus"][0]),
+            [
+                ("power_limit", "failed", "operation timed out"),
+                ("gpu_offset", "skipped", ""),
+                ("xbar_offset", "skipped", ""),
+            ]
+        );
+    }
+
+    #[test]
+    fn unusable_device_is_an_error_of_the_gpu() {
+        for (error, kind) in [
+            (NvmlError::NotSupported, "unsupported"),
+            (NvmlError::Unknown(7), "device"),
+        ] {
+            let text = error.user_message();
+            let world = fail(&[(0, "validate", error)]);
+            let (log, document) = apply_json(&world, "-x 1 -o 5", &[Written]);
+            assert_eq!(log, locked(&[]));
+            let gpu = &document["gpus"][0];
+            assert_eq!(gpu["results"], json!([]));
+            assert_eq!(gpu["error"], text);
+            assert_eq!(gpu["error_kind"], kind);
+        }
+    }
+
+    #[test]
+    fn one_failing_gpu_does_not_stop_the_other() {
+        let args = "-d all -x 100 -o 150";
+        for failing in [0, 1] {
+            let mut groups = [Written; 2];
+            groups[failing] = UNCERTAIN;
+            let (_, document) = apply_json(&World::default(), args, &groups);
+            assert_eq!(document["ok"], false);
+            for (i, gpu) in document["gpus"].as_array().unwrap().iter().enumerate() {
+                assert_eq!(gpu["index"], i);
+                let statuses: Vec<_> = summary(gpu).iter().map(|r| r.1).collect();
+                let group = if i == failing { "failed" } else { "applied" };
+                assert_eq!(statuses, ["applied", group]);
+            }
+        }
+        let world = World {
+            lock_error: Some((0, || rm::StateError::Busy.into())),
+            ..World::default()
+        };
+        let (_, document) = apply_json(&world, args, &[Written; 2]);
+        assert_eq!(document["gpus"][0]["results"], json!([]));
+        assert_eq!(document["gpus"][0]["error_kind"], "busy");
+        assert_eq!(summary(&document["gpus"][1]).len(), 2);
+        let (log, _) = apply(&world, args, &[Written; 2]);
+        assert_eq!(
+            log[1],
+            "err: error[gpu 0]: GPU busy, locked by another nvoc operation"
+        );
+    }
+
+    fn zero(domains: &[Domain]) -> Vec<Setting> {
+        domains.iter().map(|d| Setting::Domain(*d, 0)).collect()
+    }
+
+    /// `check` is the result of the check after the ordinary reset. The card has no known
+    /// voltage rail.
+    fn reset(
+        world: &World,
+        json: bool,
+        groups: &[Group],
+        check: Result<(), &str>,
+    ) -> (Vec<String>, bool) {
+        let targets = zero(&[Domain::XbarOffset, Domain::SysOffset]);
+        let devices: Vec<_> = (0..groups.len() as u32)
+            .map(|id| (id, Fake { id, world }))
+            .collect();
+        finish(world, json, |json, emit| {
+            let ok = reset_each(&devices, json, emit, |idx, dev, sink| {
+                dev.locked(|| {
+                    reset_one(
+                        idx,
+                        false,
+                        sink,
+                        |_| {
+                            dev.log(format!("{idx} group"));
+                            match groups[idx as usize] {
+                                NoPlan => Err(group_error("no plan", Written::No, None)),
+                                Fails(reason, written) => {
+                                    Err(group_error(reason, written, Some(targets.clone())))
+                                }
+                                _ => Ok((targets.clone(), ())),
+                            }
+                        },
+                        |report| gpu::reset::reset_gpu_settings(dev, false, report),
+                        |()| match check {
+                            Ok(()) => Ok(vec!["xbar offset: +0MHz".into()]),
+                            Err(e) => Err(e.into()),
+                        },
+                    )
+                })?
+            });
+            ok.then_some(()).ok_or(AppError::printed("aggregate"))
+        })
+    }
+
+    #[test]
+    fn reset_reports_both_halves() {
+        let failing = || fail(&[(0, "unlock_mem_clocks", NvmlError::InvalidArgument)]);
+        let changed = "reset, but the check after the ordinary reset failed: changed, \
+                       the offsets may have been written";
+        let uncertain = "SET outcome uncertain: x, the offsets may have been written";
+        let unclosed = "offsets verified, RM close failed: x";
+        for (outcome, check, status, error, gpu_error) in [
+            (Written, Ok(()), "applied", "", None),
+            (Written, Err("changed"), "failed", changed, None),
+            (UNSENT, Ok(()), "failed", "SET not submitted: x", None),
+            (UNCERTAIN, Ok(()), "failed", uncertain, None),
+            (UNCLOSED, Ok(()), "applied", "", Some(unclosed)),
+            (NoPlan, Ok(()), "failed", "no plan", None),
+        ] {
+            for ordinary_ok in [true, false] {
+                let world = if ordinary_ok {
+                    World::default()
+                } else {
+                    failing()
+                };
+                let (mut log, ok) = reset(&world, true, &[outcome], check);
+                let document = document(&mut log);
+                assert_eq!(
+                    ok,
+                    ordinary_ok && status == "applied" && gpu_error.is_none()
+                );
+                assert_eq!(document["ok"], ok);
+                assert_eq!(
+                    log[2..],
+                    locked(&RESET_CALLS)[1..],
+                    "ordinary reset always runs"
+                );
+
+                let gpu = &document["gpus"][0];
+                let names: &[&str] = if outcome == NoPlan {
+                    &GROUP
+                } else {
+                    &["xbar_offset", "sys_offset"]
+                };
+                let mut expected: Vec<_> = names.iter().map(|n| (*n, status, error)).collect();
+                let mem = if ordinary_ok {
+                    ("mem_clocks", "applied", "")
+                } else {
+                    ("mem_clocks", "failed", "invalid argument")
+                };
+                expected.extend([
+                    ("gpu_offset", "applied", ""),
+                    ("gpu_clocks", "applied", ""),
+                    mem,
+                    ("mem_offset", "applied", ""),
+                    ("power_limit", "applied", ""),
+                ]);
+                assert_eq!(summary(gpu), expected);
+                assert_eq!(gpu.get("error").and_then(Value::as_str), gpu_error);
+            }
+        }
+    }
+
+    #[test]
+    fn reset_text() {
+        let ordinary = [
+            "0 set_gpu_offset 0",
+            "out: gpu offset: reset",
+            "0 unlock_gpu_clocks",
+            "out: gpu clocks: reset",
+            "0 unlock_mem_clocks",
+            "out: mem clocks: reset",
+            "0 set_mem_offset 0",
+            "out: mem offset: reset",
+            "0 reset_power_limit",
+            "out: power limit: reset",
+        ];
+        let start = ["out: gpu 0: Fake 0", "0 locked", "0 group"];
+        let world = World::default();
+        let (log, ok) = reset(&world, false, &[Written], Ok(()));
+        assert!(ok);
+        let end = ["out: xbar offset: +0MHz", "0 unlocked"];
+        assert_eq!(log, [&start[..], &ordinary, &end].concat());
+
+        let (log, ok) = reset(&world, false, &[UNCERTAIN], Ok(()));
+        assert!(!ok);
+        let error = ["err: error[gpu 0 experimental]: SET outcome uncertain: x"];
+        assert_eq!(
+            log,
+            [&start[..], &error, &ordinary, &["0 unlocked"]].concat()
+        );
+
+        let (log, ok) = reset(&world, false, &[Written], Err("changed"));
+        assert!(!ok);
+        let end = ["0 unlocked", "err: error[experimental]: changed"];
+        assert_eq!(log, [&start[..], &ordinary, &end].concat());
+    }
+
+    #[test]
+    fn reset_of_several_gpus() {
+        let world = fail(&[(0, "validate", NvmlError::NotSupported)]);
+        let (mut log, ok) = reset(&world, true, &[Written, NoPlan, Written], Ok(()));
+        let document = document(&mut log);
+        assert!(!ok);
+        assert_eq!(document["gpus"][0]["results"], json!([]));
+        assert_eq!(document["gpus"][0]["error_kind"], "unsupported");
+        assert_eq!(summary(&document["gpus"][1]).len(), 9);
+        assert_eq!(
+            summary(&document["gpus"][1])[0],
+            ("xbar_offset", "failed", "no plan")
+        );
+        assert!(summary(&document["gpus"][2])
+            .iter()
+            .all(|r| r.1 == "applied"));
+    }
+
+    /// The mock has a graphics offset of 856. Scenario 18 has no valid power limits.
+    fn preview(scenario: u32, args: &str, blocked: &[u32]) -> (Vec<String>, bool) {
+        let args = format!("nvoc --experimental {args} --dry-run");
+        let config = cli::Config::try_from_iter(args.split(' ')).unwrap();
+        let Operation::Overclock(params) = &config.operation else {
+            unreachable!()
+        };
+        let world = World::default();
+        let mut result = None;
+        Installed::with_fixture(scenario, |owner| {
+            let calls = Cell::new(0);
+            let plan = |_: rm::Selected<'_>, _| {
+                if blocked.contains(&calls.replace(calls.get() + 1)) {
+                    return Err(GroupError {
+                        preview: Some("the plan".into()),
+                        ..group_error("unrecognized", Written::No, None)
+                    });
+                }
+                Ok(Preview {
+                    text: "the plan".into(),
+                    targets: Vec::new(),
+                })
+            };
+            result = Some(finish(&world, params.json, |json, emit| {
+                preview_with(owner, &config.devices, params, json, emit, plan)
+            }));
+        });
+        result.unwrap()
+    }
+
+    #[test]
+    fn dry_run_has_the_order_of_the_real_run() {
+        for (args, first, second) in [
+            ("-c 200,3090 -o 0", "gpu_offset", "gpu_clocks"),
+            ("-c 200,2860 -o 900", "gpu_clocks", "gpu_offset"),
+        ] {
+            let (mut log, ok) = preview(0, &format!("-x 100 {args} --json"), &[]);
+            assert!(ok);
+            let document = document(&mut log);
+            assert!(log.is_empty());
+            assert_eq!(
+                summary(&document["gpus"][0]),
+                [first, second, "xbar_offset"].map(|setting| (setting, "preview", ""))
+            );
+        }
+    }
+
+    #[test]
+    fn blocked_dry_run_of_one_gpu() {
+        let args = "-d all -x 100 -o 5";
+        let (mut log, ok) = preview(0, &format!("{args} --json"), &[0]);
+        assert!(!ok);
+        let document = document(&mut log);
+        assert_eq!(
+            summary(&document["gpus"][0]),
+            [
+                ("xbar_offset", "failed", "unrecognized"),
+                ("gpu_offset", "skipped", ""),
+            ]
+        );
+        assert_eq!(
+            summary(&document["gpus"][1]),
+            [
+                ("gpu_offset", "preview", ""),
+                ("xbar_offset", "preview", ""),
+            ]
+        );
+        let (log, ok) = preview(0, args, &[0]);
+        assert!(!ok);
+        assert_eq!(
+            log,
+            [
+                "out: gpu 0: Mock GPU",
+                "err: error[gpu 0]: the plan\nwrite unavailable: unrecognized",
+                "out: gpu 1: Mock GPU",
+                "out: the plan",
+                "out: gpu offset: +5MHz (dry run)",
+            ]
+        );
+    }
+
+    #[test]
+    fn dry_run_without_power_limits() {
+        let error = "experimental NVML: invalid or unavailable power limits";
+        // As in `unreadable_power_limits_stop_everything`, also if the plan would fail too.
+        for blocked in [&[][..], &[0]] {
+            let (mut log, ok) = preview(18, "-x 100 -o 5 -p 90 --json", blocked);
+            assert!(!ok);
+            assert_eq!(
+                summary(&document(&mut log)["gpus"][0]),
+                [
+                    ("power_limit", "failed", error),
+                    ("gpu_offset", "skipped", ""),
+                    ("xbar_offset", "skipped", ""),
+                ]
+            );
+        }
+        let (log, ok) = preview(18, "-x 100 -o 5 -p 90", &[]);
+        assert!(!ok);
+        assert_eq!(
+            log,
+            [
+                "out: gpu 0: Mock GPU".into(),
+                "out: the plan".into(),
+                "out: gpu offset: +5MHz (dry run)".into(),
+                format!("err: error[gpu 0]: {error}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn selection_and_cleanup_errors_are_at_the_top() {
+        let (mut log, ok) = preview(0, "-x 100 -d 5 --json", &[]);
+        assert!(!ok);
+        assert_eq!(
+            document(&mut log),
+            json!({"dry_run": false, "ok": false, "gpus": [],
+                "error": "device index 5 out of range (have 2)", "error_kind": "device"})
+        );
+        let lost = AppError::new("device", NvmlError::GpuIsLost);
+        let both = with_cleanup(lost, "unload".into());
+        assert_eq!(
+            both.text(),
+            "gpu lost, reset required, cleanup failed: unload"
+        );
+        assert!(both.kind == ErrorKind::Device && !both.printed);
+        let cleanup = with_cleanup(AppError::printed("aggregate"), "unload".into());
+        assert!(cleanup.text() == "unload" && !cleanup.printed);
+    }
+}

@@ -2,8 +2,16 @@
 
 use crate::gpu::control::{write, Gpu};
 use crate::json;
-use crate::nvml::NvmlError;
 use crate::AppError;
+
+/// XBAR and SYS settings, which are written together as one group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Domain {
+    XbarOffset,
+    XbarMsvdd,
+    SysOffset,
+    SysMsvdd,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Setting {
@@ -23,6 +31,8 @@ pub enum Setting {
     DefaultPowerLimit {
         watts: Option<u32>,
     },
+    /// In MHz or mV. Only for JSON, because text shows the plan of the group.
+    Domain(Domain, i32),
 }
 
 impl Setting {
@@ -34,6 +44,10 @@ impl Setting {
             Self::GpuOffset(_) => "gpu offset",
             Self::MemOffset(_) => "mem offset",
             Self::PowerLimit { .. } | Self::DefaultPowerLimit { .. } => "power limit",
+            Self::Domain(Domain::XbarOffset, _) => "xbar offset",
+            Self::Domain(Domain::XbarMsvdd, _) => "xbar msvdd",
+            Self::Domain(Domain::SysOffset, _) => "sys offset",
+            Self::Domain(Domain::SysMsvdd, _) => "sys msvdd",
         }
     }
 
@@ -56,6 +70,15 @@ impl Setting {
                 "power_limit",
                 format!(",\"requested_percent\":100{}", watts(w)),
             ),
+            Self::Domain(domain, value) => {
+                let (setting, unit) = match domain {
+                    Domain::XbarOffset => ("xbar_offset", "mhz"),
+                    Domain::XbarMsvdd => ("xbar_msvdd", "mv"),
+                    Domain::SysOffset => ("sys_offset", "mhz"),
+                    Domain::SysMsvdd => ("sys_msvdd", "mv"),
+                };
+                (setting, format!(",\"requested_{unit}\":{value}"))
+            }
         }
     }
 }
@@ -64,7 +87,7 @@ impl Setting {
 pub enum Status {
     Applied,
     Preview,
-    Failed(NvmlError),
+    Failed(String),
     Skipped,
 }
 
@@ -79,7 +102,7 @@ impl Outcome {
         let status = match write(device, &mut setting, dry_run) {
             Ok(()) if dry_run => Status::Preview,
             Ok(()) => Status::Applied,
-            Err(e) => Status::Failed(e),
+            Err(e) => Status::Failed(e.user_message().into()),
         };
         Self { setting, status }
     }
@@ -89,7 +112,7 @@ impl Outcome {
         let (status, error) = match &self.status {
             Status::Applied => ("applied", None),
             Status::Preview => ("preview", None),
-            Status::Failed(e) => ("failed", Some(e.user_message())),
+            Status::Failed(e) => ("failed", Some(e)),
             Status::Skipped => ("skipped", None),
         };
         let error = error.map_or(String::new(), |e| format!(",\"error\":{}", json::quoted(e)));
@@ -149,7 +172,7 @@ pub fn reset_text(outcome: &Outcome) -> Vec<Line> {
             vec![Line::Out(format!("{label}: {value} (dry run)"))]
         }
         Status::Failed(e) => {
-            let mut lines = vec![Line::Err(format!("error[{label}]: {}", e.user_message()))];
+            let mut lines = vec![Line::Err(format!("error[{label}]: {e}"))];
             if matches!(outcome.setting, Setting::GpuOffset(_)) {
                 lines.push(Line::Err(
                     "  hint: clocks may remain elevated, try sudo nvoc -o 0".into(),
@@ -161,7 +184,8 @@ pub fn reset_text(outcome: &Outcome) -> Vec<Line> {
     }
 }
 
-/// Everything one GPU reported. `error` is `None` only if every setting succeeded.
+/// Everything one GPU reported. `error` is `None` only if every setting succeeded. It counts
+/// as printed if a failed result has it.
 pub struct GpuResult {
     pub index: u32,
     pub uuid: Option<String>,
@@ -173,8 +197,7 @@ impl GpuResult {
     fn render_json(&self) -> String {
         let uuid = self.uuid.as_deref().map_or("null".into(), json::quoted);
         let results: Vec<String> = self.results.iter().map(Outcome::render_json).collect();
-        // With results, the failed ones carry the error.
-        let error = self.error.as_ref().filter(|_| results.is_empty());
+        let error = self.error.as_ref().filter(|e| !e.printed);
         format!(
             "{{\"index\":{},\"uuid\":{uuid},\"results\":[{}]{}}}",
             self.index,
@@ -192,7 +215,7 @@ fn error_fields(error: &AppError) -> String {
     )
 }
 
-/// `error` is set if no GPU was reached.
+/// `error` is about the whole command, not about one GPU.
 pub fn render_json(
     dry_run: bool,
     ok: bool,

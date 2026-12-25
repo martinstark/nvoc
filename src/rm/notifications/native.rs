@@ -116,7 +116,11 @@ mod tests {
         write.write_all(&[1]).unwrap();
         assert_ne!(source.poll(Duration::ZERO).unwrap() & libc::POLLIN, 0);
         drop(write);
-        assert_ne!(source.poll(Duration::ZERO).unwrap() & libc::POLLHUP, 0);
+        // A child of a parallel test holds a copy of the write end until its exec.
+        assert!((0..1000).any(|_| {
+            std::thread::sleep(Duration::from_millis(1));
+            source.poll(Duration::ZERO).unwrap() & libc::POLLHUP != 0
+        }));
         assert!(source.poll(Duration::MAX).is_err());
     }
 }

@@ -48,6 +48,28 @@ If a write is interrupted or its outcome is uncertain, check `nvoc info`
 before retrying. nvoc does not replay settings. It only records the last clock
 lock, for `nvoc info --json`.
 
+## Results as JSON
+
+`--experimental --json` prints the same document as [ordinary commands](../README.md#results-as-json).
+
+- XBAR and SYS settings are written as one group, so all of them have the same
+  `status` and `error`. The error names the one that is the problem, if any.
+- `applied` means that the readback matched, or that no write was needed.
+- `failed` means that nothing was written, unless `error` ends with
+  `the offsets may have been written`: then the driver or a check after the write
+  reported a problem. Check `nvoc info`.
+- An apply checks the group first. If it cannot be written, it is `failed` and
+  every ordinary setting is `skipped`. Otherwise the group is written last, and is
+  `skipped` if an ordinary setting failed.
+- A reset starts with the group and lists what it clears. A voltage that nvoc
+  cannot write on the card is not listed. All four settings are `failed` if nvoc
+  got no plan. The ordinary settings are always tried. If the check of the group
+  after them fails, it is `failed` with the ending above.
+- `results` of a dry run are in the order of the real command.
+- A GPU can have `error` next to `results` if the driver connection did not close
+  and no result says so. An error while unloading NVML
+  is at the top level.
+
 ## Voltage requests
 
 nvoc selects the XBAR and SYS voltage field by [desktop PCI ID](https://download.nvidia.com/XFree86/Linux-x86_64/620.85.02/README/supportedchips.html)

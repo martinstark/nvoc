@@ -1,4 +1,5 @@
 use super::*;
+use crate::gpu::outcome::{Domain, Setting};
 use crate::rm::{
     held::{Environment, Probe},
     lifecycle::ClockSample,
@@ -122,10 +123,16 @@ fn unchanged_reset_skips_set_recognition_but_keeps_other_checks() {
     let reset = || obs.snapshot.live_plan(direct::Request::Reset).unwrap();
     let no_set = || panic!("unchanged reset checked SET");
     let preview = describe(&obs, reset(), no_set, || Ok(())).unwrap();
-    assert!(preview.contains("experimental: no write needed"));
-    assert!(!preview.contains("SET implementation recognized"));
+    assert!(preview.text.contains("experimental: no write needed"));
+    assert!(!preview.text.contains("SET implementation recognized"));
+    let zero = [Domain::XbarOffset, Domain::SysOffset].map(|d| Setting::Domain(d, 0));
+    assert_eq!(preview.targets, zero);
     let error = describe(&obs, reset(), no_set, || Err("tuning unavailable".into())).unwrap_err();
-    assert!(error.contains("tuning unavailable"));
+    assert_eq!(error.reason, "tuning unavailable");
+    assert_eq!(error.targets.as_deref(), Some(&zero[..]));
+    assert!(error
+        .to_string()
+        .ends_with("\nwrite unavailable: tuning unavailable"));
     let unsupported = obs
         .snapshot
         .live_plan(direct::Request::Set {
@@ -138,6 +145,7 @@ fn unchanged_reset_skips_set_recognition_but_keeps_other_checks() {
     assert!(!unsupported.needs_write(&obs.snapshot));
     assert!(describe(&obs, unsupported, no_set, || Ok(()))
         .unwrap_err()
+        .reason
         .contains("read-only"));
 }
 
@@ -164,13 +172,17 @@ fn preview_subprocess() {
         if case == "-1000" {
             args.extend(["-c", "100,3000", "-o", "900"]);
         }
+        if case == "7" {
+            args.push("--json");
+        }
         let config = crate::cli::Config::try_from_iter(args).unwrap();
         let calls = Cell::new(0);
         // Scenario 18 has no valid power limits, which also hides the current offset.
         let scenario = if case == "2" { 18 } else { 0 };
         Installed::with_fixture(scenario, |owner| {
-            let result = crate::run_config(config, |spec, params| {
-                crate::gpu::experimental::preview_with(owner, spec, params, |device, offset| {
+            let result = crate::run_config(config, |spec, params, json| {
+                let emit = &crate::Line::print;
+                let plan = |device: crate::rm::Selected<'_>, offset| {
                     let fake = Fake::new();
                     calls.set(calls.get() + 1);
                     // Both groups begin at zero. Inject a missing XBAR on only
@@ -207,17 +219,38 @@ fn preview_subprocess() {
                         },
                         || Ok(()),
                     )
-                })
+                };
+                crate::gpu::experimental::preview_with(owner, spec, params, json, emit, plan)
             });
             assert_eq!(
                 result.is_ok(),
-                matches!(case.as_str(), "0" | "-1000" | "1000")
+                matches!(case.as_str(), "0" | "7" | "-1000" | "1000")
             );
         });
         assert_eq!(calls.get(), 2);
         assert_eq!(RUNTIME_OPENS.load(std::sync::atomic::Ordering::Relaxed), 0);
         return;
     }
+    let run = |offset| {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rm::clock_domains::tests::held::preview_subprocess",
+                "--nocapture",
+            ])
+            .env(CASE, offset)
+            .output()
+            .unwrap()
+    };
+    let json = run("7");
+    let stdout = String::from_utf8(json.stdout).unwrap();
+    assert!(json.status.success() && json.stderr.is_empty(), "{stdout}");
+    let results = r#""results":[{"setting":"xbar_offset","status":"preview","requested_mhz":7}]}"#;
+    assert_eq!(stdout.matches(results).count(), 2, "{stdout}");
+    assert!(
+        !stdout.contains("Mock GPU") && !stdout.contains("dry run"),
+        "{stdout}"
+    );
     for (offset, expected) in [
         ("0", "experimental: no write needed"),
         ("6", "write unavailable: unrecognized SET implementation"),
@@ -232,15 +265,7 @@ fn preview_subprocess() {
         ("2147483647", "overflows"),
         ("1", "XBAR domain is missing"),
     ] {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "rm::clock_domains::tests::held::preview_subprocess",
-                "--nocapture",
-            ])
-            .env(CASE, offset)
-            .output()
-            .unwrap();
+        let output = run(offset);
         let log = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),

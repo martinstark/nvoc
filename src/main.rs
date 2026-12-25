@@ -104,6 +104,14 @@ impl AppError {
         }
     }
 
+    /// The output has this error already.
+    pub fn reported(self) -> Self {
+        Self {
+            printed: true,
+            ..self
+        }
+    }
+
     /// Set the kind, unless the error itself already gave one.
     pub fn or_kind(mut self, kind: ErrorKind) -> Self {
         if self.kind == ErrorKind::Other {
@@ -261,6 +269,29 @@ fn ordinary_tuning<D: Gpu>(
     }
 }
 
+/// Run `operation` on each GPU and keep the results for the JSON document.
+fn collect<D: Gpu>(
+    devices: &[(u32, D)],
+    gpus: &mut Vec<GpuResult>,
+    mut operation: impl FnMut(u32, D, &mut Vec<Outcome>) -> Result<(), AppError>,
+) -> bool {
+    for &(index, dev) in devices {
+        let uuid = dev.uuid().ok();
+        let mut results = Vec::new();
+        let result = dev
+            .validate()
+            .map_err(|e| AppError::new("gpu", e).or_kind(ErrorKind::Device))
+            .and_then(|()| operation(index, dev, &mut results));
+        gpus.push(GpuResult {
+            index,
+            uuid,
+            results,
+            error: result.err(),
+        });
+    }
+    gpus.iter().all(|gpu| gpu.error.is_none())
+}
+
 /// Apply or reset each GPU. Text is emitted as each setting finishes; with `json`,
 /// nothing is emitted and the results are collected instead.
 fn tune<D: Gpu>(
@@ -280,23 +311,11 @@ fn tune<D: Gpu>(
             })
         });
     };
-    for &(index, dev) in devices {
-        let uuid = dev.uuid().ok();
-        let mut results = Vec::new();
-        let result = dev
-            .validate()
-            .map_err(|e| AppError::new("gpu", e).or_kind(ErrorKind::Device))
-            .and_then(|()| {
-                ordinary_tuning(dev, dry_run, || operation(dev, &mut |o| results.push(o)))
-            });
-        gpus.push(GpuResult {
-            index,
-            uuid,
-            results,
-            error: result.err(),
-        });
-    }
-    gpus.iter().all(|gpu| gpu.error.is_none())
+    collect(devices, gpus, |_, dev, results| {
+        ordinary_tuning(dev, dry_run, || {
+            operation(dev, &mut |o| results.push(o)).map_err(AppError::reported)
+        })
+    })
 }
 
 fn tune_all<D: Gpu>(
@@ -350,7 +369,11 @@ fn run() -> Result<(), AppError> {
 
 fn run_config(
     config: cli::Config,
-    preview: impl FnOnce(&cli::Devices, &cli::OverclockParams) -> Result<(), AppError>,
+    preview: impl FnOnce(
+        &cli::Devices,
+        &cli::OverclockParams,
+        Option<&mut Vec<GpuResult>>,
+    ) -> Result<(), AppError>,
 ) -> Result<(), AppError> {
     let Some(dry_run) = config.operation.json_dry_run() else {
         return run_operation(config, preview, None);
@@ -363,7 +386,11 @@ fn run_config(
 /// `json` collects the results of an apply or reset, which then prints nothing.
 fn run_operation(
     config: cli::Config,
-    preview: impl FnOnce(&cli::Devices, &cli::OverclockParams) -> Result<(), AppError>,
+    preview: impl FnOnce(
+        &cli::Devices,
+        &cli::OverclockParams,
+        Option<&mut Vec<GpuResult>>,
+    ) -> Result<(), AppError>,
     json: Option<&mut Vec<GpuResult>>,
 ) -> Result<(), AppError> {
     if let Operation::Capabilities { json } = config.operation {
@@ -379,20 +406,22 @@ fn run_operation(
     if config.operation.requests_experimental() {
         if let Operation::Overclock(params) = &config.operation {
             if params.dry_run {
-                return preview(&config.devices, params);
+                return preview(&config.devices, params, json);
             }
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         return match &config.operation {
-            Operation::Overclock(params) => gpu::experimental::apply(&config.devices, params),
-            Operation::Reset { dry_run, .. } => gpu::experimental::reset(&config.devices, *dry_run),
+            Operation::Overclock(params) => gpu::experimental::apply(&config.devices, params, json),
+            Operation::Reset { dry_run, .. } => {
+                gpu::experimental::reset(&config.devices, *dry_run, json)
+            }
             _ => unreachable!("experimental request"),
         };
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        return Err(AppError::msg(
-            "xbar",
-            "XBAR/SYS tuning requires Linux x86_64".into(),
-        ));
+        return Err(
+            AppError::msg("xbar", "XBAR/SYS tuning requires Linux x86_64".into())
+                .or_kind(ErrorKind::Unsupported),
+        );
     }
 
     let _cleanup = gpu::init_with_cleanup()?;

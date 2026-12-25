@@ -10,6 +10,8 @@ const SCHEMA: u32 = 1;
 const FEATURES: &[&str] = &[
     "apply.json",
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    "experimental.json",
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     "experimental.offsets",
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     "info.experimental_ranges",
@@ -64,6 +66,7 @@ mod tests {
     #[test]
     fn features_listed_only_on_linux_x86_64() {
         for feature in [
+            "experimental.json",
             "experimental.offsets",
             "info.experimental_ranges",
             "info.gpu_clock_lock",
@@ -91,7 +94,7 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             let config =
                 crate::cli::Config::try_from_iter(["nvoc", "capabilities", "--json"]).unwrap();
-            let result = crate::run_config(config, |_, _| unreachable!());
+            let result = crate::run_config(config, |_, _, _| unreachable!());
             assert!(result.is_ok(), "{}", result.unwrap_err());
             let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
             assert!(!maps.contains("libnvidia-ml"), "NVML was loaded");

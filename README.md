@@ -66,7 +66,7 @@ Info and dry runs take no lock. Other tuning tools can still interfere.
 # use device flag on multi gpu systems, defaults to device 0
 -d, --device <SELECTOR>      # gpu device selector:
                              # index | uuid | name:pattern | regex:pattern | all
---json                       # emit json output (not for experimental writes)
+--json                       # emit json output
 --uuid                       # emit device uuids separated by line break (list)
 --dry-run                    # preview changes
 
@@ -130,7 +130,7 @@ core offset, memory offset and power limit in that order, but if `-c` comes with
 an `-o` lower than the card's current offset, the core offset goes first. After a
 failure the rest is skipped. A reset clears the core offset before it unlocks the
 clocks, and tries every setting even if one fails. `--dry-run` shows this order,
-except that it lists XBAR and SYS first although an apply writes them last.
+except that its text lists XBAR and SYS first although an apply writes them last.
 
 Power limits are percentages of the GPU's default power limit. `nvoc` does not enforce a fixed percentage range; the card's NVML min/max power limits decide the effective watts.
 
@@ -151,7 +151,9 @@ sudo nvoc reset --json
 
 - `results` are in the order nvoc worked through the settings, which is not fixed.
 - `setting` is `gpu_clocks`, `gpu_offset`, `mem_offset`, `power_limit` or, for
-  reset only, `mem_clocks`. A power reset has `requested_percent` 100.
+  reset only, `mem_clocks`. A power reset has `requested_percent` 100. With
+  `--experimental` there are also `xbar_offset` and `sys_offset` with
+  `requested_mhz`, and `xbar_msvdd` and `sys_msvdd` with `requested_mv`.
 - `status` is `applied`, `failed`, `skipped` (after a failure) or `preview`
   (`--dry-run`).
 - `actual_w` is the power limit nvoc sent or would send, in watts after
@@ -164,8 +166,9 @@ sudo nvoc reset --json
   the end, so if there is no document, the result is unknown.
 - Errors in the document are not repeated on stderr. Exit codes are the same as
   without `--json`.
-- Usage errors, including `--json` with `--experimental`, exit 2 with text on
-  stderr and no document.
+- Usage errors exit 2 with text on stderr and no document.
+
+[Results of XBAR and SYS settings](docs/rm-xbar-direct.md#results-as-json)
 
 ### Info
 
@@ -259,7 +262,7 @@ nvoc list --json
 ```
 $ nvoc capabilities
 version: 0.4.0
-features: apply.json, experimental.offsets, info.experimental_ranges, info.gpu_clock_lock, info.offset_ranges, reset.json
+features: apply.json, experimental.json, experimental.offsets, info.experimental_ranges, info.gpu_clock_lock, info.offset_ranges, reset.json
 ```
 
 ```bash

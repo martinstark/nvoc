@@ -48,7 +48,7 @@ pub fn apply<D: Gpu>(
         }
         let outcome = Outcome::run(device, setting, params.dry_run);
         if let Status::Failed(e) = &outcome.status {
-            result = Err(AppError::new(setting.label(), e.clone()));
+            result = Err(AppError::msg(setting.label(), e.clone()));
         }
         report(outcome);
     }

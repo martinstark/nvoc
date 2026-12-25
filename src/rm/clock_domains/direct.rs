@@ -1,5 +1,6 @@
 //! Absolute XBAR and SYS requests on the current GPU control group.
 use super::*;
+use crate::gpu::outcome::{Domain as Name, Setting};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Request {
@@ -47,7 +48,62 @@ pub(crate) struct Plan {
     pub(in crate::rm) blocker: Option<String>,
 }
 
+/// Whether the group has the requested values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Written {
+    No,
+    /// Submitted, but the driver reported an error or the readback did not match.
+    Unknown,
+    Yes,
+}
+
+#[derive(Debug)]
+pub(crate) struct GroupError {
+    pub reason: String,
+    /// What a dry run shows before the reason.
+    pub preview: Option<String>,
+    /// What would be set, if nvoc got as far as a plan.
+    pub targets: Option<Vec<Setting>>,
+    pub written: Written,
+    /// Also in `reason`. Set if closing the driver connection failed as well.
+    pub unclosed: Option<String>,
+}
+
+impl From<String> for GroupError {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            preview: None,
+            targets: None,
+            written: Written::No,
+            unclosed: None,
+        }
+    }
+}
+
+impl std::fmt::Display for GroupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(preview) = &self.preview {
+            write!(f, "{preview}\nwrite unavailable: ")?;
+        }
+        f.write_str(&self.reason)
+    }
+}
+
 impl Plan {
+    pub(crate) fn settings(&self) -> Vec<Setting> {
+        let setting = |target: &Patch| {
+            let name = match (target.id, target.field) {
+                (1, Field::Frequency) => Name::XbarOffset,
+                (1, Field::Msvdd) => Name::XbarMsvdd,
+                (_, Field::Frequency) => Name::SysOffset,
+                (_, Field::Msvdd) => Name::SysMsvdd,
+            };
+            Setting::Domain(name, target.raw / 1000)
+        };
+        self.targets.iter().map(setting).collect()
+    }
+
     pub(in crate::rm) fn needs_write(&self, snapshot: &Snapshot) -> bool {
         self.image != snapshot.raw_control()
     }
