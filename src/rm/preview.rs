@@ -8,8 +8,25 @@ use crate::gpu::outcome::Setting;
 
 #[derive(Debug)]
 pub(crate) struct Preview {
-    pub text: String,
+    /// One for each target of an apply. A reset can have more.
+    pub lines: Vec<String>,
+    pub summary: String,
     pub targets: Vec<Setting>,
+    /// What to write before a clock lock.
+    pub lowered: Option<Request>,
+}
+
+impl Preview {
+    pub(crate) fn text(&self) -> String {
+        let summary = std::iter::once(&self.summary);
+        let lines: Vec<&str> = self.lines.iter().chain(summary).map(|l| &**l).collect();
+        lines.join("\n")
+    }
+}
+
+/// Whether the group no longer has the requested values. `false` if it cannot be read.
+pub(crate) fn changed(device: Selected<'_>, written: Request) -> bool {
+    read_live(device).is_ok_and(|observation| observation.snapshot.differs(written))
 }
 
 pub(crate) fn offsets(device: Selected<'_>, requested: Request) -> Result<Preview, GroupError> {
@@ -38,11 +55,15 @@ pub(super) fn describe(
 ) -> Result<Preview, GroupError> {
     let needs_write = plan.needs_write(&observation.snapshot);
     let targets = plan.settings();
-    let mut lines = plan.preview;
-    lines.push(format!(
-        "layout {:?}, driver {}",
-        observation.snapshot.profile, observation.driver
-    ));
+    let mut preview = Preview {
+        lines: plan.preview,
+        summary: format!(
+            "layout {:?}, driver {}",
+            observation.snapshot.profile, observation.driver
+        ),
+        targets,
+        lowered: plan.lowered,
+    };
     let result = match plan.blocker {
         Some(reason) => Err(reason),
         None if needs_write => check_set(),
@@ -50,20 +71,17 @@ pub(super) fn describe(
     };
     if let Err(reason) = result.and_then(|_| check_tuning()) {
         return Err(GroupError {
-            preview: Some(lines.join("\n")),
-            targets: Some(targets),
+            preview: Some(preview.text()),
+            targets: Some(preview.targets),
             ..reason.into()
         });
     }
-    lines.push(if needs_write {
-        "experimental: SET implementation recognized, write access untested".into()
+    preview.summary += if needs_write {
+        "\nexperimental: SET implementation recognized, write access untested"
     } else {
-        "experimental: no write needed".into()
-    });
-    Ok(Preview {
-        text: lines.join("\n"),
-        targets,
-    })
+        "\nexperimental: no write needed"
+    };
+    Ok(preview)
 }
 
 pub(crate) fn verify_reset(

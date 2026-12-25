@@ -21,7 +21,7 @@ pub(crate) use error::RmError;
 pub(crate) use held::setter::live::set_offset;
 #[cfg(test)]
 pub(crate) use lock::tests::Temp;
-pub(crate) use lock::{ClockRecord, StateError};
+pub(crate) use lock::{ClockRecord, LockedGpu, StateError};
 
 /// Every CLI writer takes the same nonblocking per-UUID lock.
 pub(crate) fn with_gpu_lock<R>(

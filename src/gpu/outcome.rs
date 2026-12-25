@@ -13,6 +13,24 @@ pub enum Domain {
     SysMsvdd,
 }
 
+impl Domain {
+    fn label(self) -> &'static str {
+        match self {
+            Self::XbarOffset => "xbar offset",
+            Self::XbarMsvdd => "xbar msvdd offset",
+            Self::SysOffset => "sys offset",
+            Self::SysMsvdd => "sys msvdd offset",
+        }
+    }
+
+    fn unit(self) -> &'static str {
+        match self {
+            Self::XbarOffset | Self::SysOffset => "MHz",
+            Self::XbarMsvdd | Self::SysMsvdd => "mV",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Setting {
     LockGpuClocks {
@@ -31,7 +49,7 @@ pub enum Setting {
     DefaultPowerLimit {
         watts: Option<u32>,
     },
-    /// In MHz or mV. Only for JSON, because text shows the plan of the group.
+    /// In MHz or mV.
     Domain(Domain, i32),
 }
 
@@ -44,10 +62,7 @@ impl Setting {
             Self::GpuOffset(_) => "gpu offset",
             Self::MemOffset(_) => "mem offset",
             Self::PowerLimit { .. } | Self::DefaultPowerLimit { .. } => "power limit",
-            Self::Domain(Domain::XbarOffset, _) => "xbar offset",
-            Self::Domain(Domain::XbarMsvdd, _) => "xbar msvdd",
-            Self::Domain(Domain::SysOffset, _) => "sys offset",
-            Self::Domain(Domain::SysMsvdd, _) => "sys msvdd",
+            Self::Domain(domain, _) => domain.label(),
         }
     }
 
@@ -71,12 +86,13 @@ impl Setting {
                 format!(",\"requested_percent\":100{}", watts(w)),
             ),
             Self::Domain(domain, value) => {
-                let (setting, unit) = match domain {
-                    Domain::XbarOffset => ("xbar_offset", "mhz"),
-                    Domain::XbarMsvdd => ("xbar_msvdd", "mv"),
-                    Domain::SysOffset => ("sys_offset", "mhz"),
-                    Domain::SysMsvdd => ("sys_msvdd", "mv"),
+                let setting = match domain {
+                    Domain::XbarOffset => "xbar_offset",
+                    Domain::XbarMsvdd => "xbar_msvdd",
+                    Domain::SysOffset => "sys_offset",
+                    Domain::SysMsvdd => "sys_msvdd",
                 };
+                let unit = domain.unit().to_lowercase();
                 (setting, format!(",\"requested_{unit}\":{value}"))
             }
         }
@@ -151,6 +167,7 @@ pub fn apply_text(outcome: &Outcome) -> Vec<Line> {
         Setting::PowerLimit { percent, watts } => {
             format!("{percent}% ({}W)", watts.unwrap_or_default())
         }
+        Setting::Domain(domain, value) => format!("{value:+}{}", domain.unit()),
         _ => "reset".into(),
     };
     vec![Line::Out(format!(

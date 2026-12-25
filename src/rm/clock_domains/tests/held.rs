@@ -123,8 +123,8 @@ fn unchanged_reset_skips_set_recognition_but_keeps_other_checks() {
     let reset = || obs.snapshot.live_plan(direct::Request::Reset).unwrap();
     let no_set = || panic!("unchanged reset checked SET");
     let preview = describe(&obs, reset(), no_set, || Ok(())).unwrap();
-    assert!(preview.text.contains("experimental: no write needed"));
-    assert!(!preview.text.contains("SET implementation recognized"));
+    assert!(preview.text().contains("experimental: no write needed"));
+    assert!(!preview.text().contains("SET implementation recognized"));
     let zero = [Domain::XbarOffset, Domain::SysOffset].map(|d| Setting::Domain(d, 0));
     assert_eq!(preview.targets, zero);
     let error = describe(&obs, reset(), no_set, || Err("tuning unavailable".into())).unwrap_err();
@@ -286,6 +286,11 @@ fn preview_subprocess() {
         // The mock has a graphics offset of 856.
         let clocks_first = "clocks: 100-3000MHz (dry run)\ngpu offset: +900MHz (dry run)\n";
         assert_eq!(log.contains(clocks_first), offset == "-1000", "{log}");
+        // Zero is what it has for XBAR.
+        let at = |text| log.find(text);
+        if let (Some(xbar), Some(clocks)) = (at("xbar offset: "), at("clocks: ")) {
+            assert_eq!(xbar < clocks, offset == "-1000", "{log}");
+        }
         let offset_first = "gpu offset: +10MHz (dry run)\nclocks: 100-3000MHz (dry run)\n";
         assert_eq!(log.contains(offset_first), offset == "1000", "{log}");
         if offset == "2" {
