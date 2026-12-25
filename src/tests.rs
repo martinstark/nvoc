@@ -13,10 +13,13 @@ fn uuid(id: u32) -> String {
 }
 
 /// `fail` holds (gpu, call, error). `log` holds GPU calls and emitted lines in order.
-/// `run` is the temporary directory that stands in for /run.
+/// `offset` is the core offset the cards have, and `offset_reads` holds whether the GPU was
+/// locked during each read of it. `run` is the temporary directory that stands in for /run.
 #[derive(Default)]
 struct World {
     log: RefCell<Vec<String>>,
+    offset: i32,
+    offset_reads: RefCell<Vec<bool>>,
     fail: Vec<(u32, &'static str, NvmlError)>,
     lock_error: Option<(u32, fn() -> AppError)>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -63,6 +66,15 @@ impl Fake<'_> {
         assert_eq!(self.world.record(self.id), None);
     }
 
+    fn is_locked(self) -> bool {
+        let count = |event: &str| {
+            let entry = format!("{} {event}", self.id);
+            let log = self.world.log.borrow();
+            log.iter().filter(|e| **e == entry).count()
+        };
+        count("locked") > count("unlocked")
+    }
+
     fn call(self, name: &str, args: impl std::fmt::Display) -> NvmlResult<()> {
         self.log(format!("{} {name} {args}", self.id).trim_end().into());
         self.check(name)
@@ -92,16 +104,7 @@ impl Gpu for Fake<'_> {
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn clock_record(self, uuid: &str) -> Result<rm::ClockRecord, rm::StateError> {
-        let count = |event: &str| {
-            let entry = format!("{} {event}", self.id);
-            self.world
-                .log
-                .borrow()
-                .iter()
-                .filter(|e| **e == entry)
-                .count()
-        };
-        assert_eq!(count("locked"), count("unlocked") + 1, "needs the GPU lock");
+        assert!(self.is_locked(), "needs the GPU lock");
         rm::ClockRecord::for_test(&self.world.run.0, uuid)
     }
     fn power_info(self) -> NvmlResult<PowerInfo> {
@@ -112,6 +115,11 @@ impl Gpu for Fake<'_> {
             min_watts: 400,
             max_watts: 600,
         })
+    }
+    fn gpu_offset(self) -> NvmlResult<i32> {
+        self.world.offset_reads.borrow_mut().push(self.is_locked());
+        self.check("gpu_offset")?;
+        Ok(self.world.offset)
     }
     fn lock_gpu_clocks(self, min: u32, max: u32) -> NvmlResult<()> {
         self.check_no_record();
@@ -215,9 +223,9 @@ fn apply_results(statuses: [&str; 4]) -> Vec<Value> {
 
 fn reset_results(statuses: [&str; 5]) -> Vec<Value> {
     let requested = [
+        json!({"setting": "gpu_offset", "requested_mhz": 0}),
         json!({"setting": "gpu_clocks"}),
         json!({"setting": "mem_clocks"}),
-        json!({"setting": "gpu_offset", "requested_mhz": 0}),
         json!({"setting": "mem_offset", "requested_mhz": 0}),
         json!({"setting": "power_limit", "requested_percent": 100}),
     ];
@@ -242,9 +250,9 @@ const APPLY_CALLS: [&str; 4] = [
 ];
 
 const RESET_CALLS: [&str; 5] = [
+    "0 set_gpu_offset 0",
     "0 unlock_gpu_clocks",
     "0 unlock_mem_clocks",
-    "0 set_gpu_offset 0",
     "0 set_mem_offset 0",
     "0 reset_power_limit",
 ];
@@ -312,6 +320,110 @@ fn json_apply_skips_settings_after_a_failure() {
     }
 }
 
+fn with_offset(offset: i32) -> World {
+    World {
+        offset,
+        ..World::default()
+    }
+}
+
+/// `APPLY` requests +150.
+#[test]
+fn apply_order_follows_the_current_offset() {
+    let unreadable = || World {
+        offset: 856,
+        ..fail(&[(0, "gpu_offset", NvmlError::NotSupported)])
+    };
+    for (world, offset_first) in [
+        (with_offset(856), true),
+        (with_offset(151), true),
+        (with_offset(150), false),
+        (with_offset(149), false),
+        (with_offset(-200), false),
+        (unreadable(), false),
+    ] {
+        let mut calls = APPLY_CALLS;
+        let mut lines = [
+            "out: clocks: 200-2800MHz",
+            "out: gpu offset: +150MHz",
+            "out: mem offset: -300MHz",
+            "out: power limit: 104% (598W)",
+        ];
+        let [mut applied, mut preview] = ["applied", "preview"].map(|s| apply_results([s; 4]));
+        if offset_first {
+            calls.swap(0, 1);
+            lines.swap(0, 1);
+            applied.swap(0, 1);
+            preview.swap(0, 1);
+        }
+
+        let (log, document, ok) = run_json(&world, 1, APPLY);
+        assert!(ok);
+        assert_eq!(log, locked(&calls));
+        assert_eq!(document["gpus"][0]["results"], json!(applied));
+
+        let (log, ok) = run(&world, 1, APPLY);
+        assert!(ok);
+        let written: Vec<_> = calls.into_iter().zip(lines).collect();
+        let written: Vec<_> = written
+            .iter()
+            .flat_map(|(call, line)| [*call, *line])
+            .collect();
+        assert_eq!(log[0], "out: gpu 0: Fake 0");
+        assert_eq!(log[1..], locked(&written));
+        assert_eq!(world.offset_reads.take(), [true; 2]);
+
+        let dry_run = format!("{APPLY} --dry-run");
+        let (log, document, ok) = run_json(&world, 1, &dry_run);
+        assert!(ok);
+        assert_eq!(log, [""; 0]);
+        assert_eq!(document["gpus"][0]["results"], json!(preview));
+
+        let (log, ok) = run(&world, 1, &dry_run);
+        assert!(ok);
+        assert_eq!(log[1..], lines.map(|line| format!("{line} (dry run)")));
+        assert_eq!(world.offset_reads.take(), [false; 2]);
+    }
+}
+
+#[test]
+fn offset_is_only_read_with_clocks_and_offset() {
+    let world = with_offset(856);
+    for args in ["-o 0", "-c 200,2800", "-c 200,2800 -m 1 -p 100", "reset"] {
+        for suffix in ["", " --dry-run"] {
+            assert!(run(&world, 1, &format!("{args}{suffix}")).1);
+            assert_eq!(world.offset_reads.take(), [false; 0], "{args}{suffix}");
+        }
+    }
+}
+
+#[test]
+fn failed_lower_offset_skips_the_clocks() {
+    let world = World {
+        offset: 856,
+        ..fail(&[(0, "set_gpu_offset", NvmlError::InvalidArgument)])
+    };
+    let (log, document, ok) = run_json(&world, 1, APPLY);
+    assert!(!ok);
+    assert_eq!(log, locked(&["0 set_gpu_offset 150"]));
+    let mut results = apply_results(["skipped", "failed", "skipped", "skipped"]);
+    results.swap(0, 1);
+    assert_eq!(document["gpus"][0]["results"], json!(results));
+
+    let (log, ok) = run(&world, 1, APPLY);
+    assert!(!ok);
+    assert_eq!(
+        log,
+        [
+            "out: gpu 0: Fake 0",
+            "0 locked",
+            "0 set_gpu_offset 150",
+            "0 unlocked",
+            "err: error[gpu offset]: invalid argument",
+        ]
+    );
+}
+
 #[test]
 fn json_reset_tries_everything() {
     let invalid = NvmlError::InvalidArgument;
@@ -326,7 +438,7 @@ fn json_reset_tries_everything() {
     assert_eq!(
         document["gpus"][0]["results"],
         json!(reset_results([
-            "failed", "applied", "failed", "applied", "failed"
+            "failed", "failed", "applied", "applied", "failed"
         ]))
     );
 }
@@ -570,12 +682,12 @@ fn text_lines_follow_each_write() {
         [
             "out: gpu 0: Fake 0",
             "0 locked",
+            "0 set_gpu_offset 0",
+            "out: gpu offset: reset",
             "0 unlock_gpu_clocks",
             "out: gpu clocks: reset",
             "0 unlock_mem_clocks",
             "out: mem clocks: reset",
-            "0 set_gpu_offset 0",
-            "out: gpu offset: reset",
             "0 set_mem_offset 0",
             "out: mem offset: reset",
             "0 reset_power_limit",
@@ -605,9 +717,9 @@ fn text_dry_runs() {
         log,
         [
             "out: gpu 0: Fake 0",
+            "out: gpu offset: +0MHz (dry run)",
             "out: gpu clocks: reset (dry run)",
             "out: mem clocks: reset (dry run)",
-            "out: gpu offset: +0MHz (dry run)",
             "out: mem offset: +0MHz (dry run)",
             "out: power limit: default (dry run)",
         ]
@@ -651,13 +763,13 @@ fn text_failures() {
         [
             "out: gpu 0: Fake 0",
             "0 locked",
+            "0 set_gpu_offset 0",
+            "err: error[gpu offset]: invalid argument",
+            "err:   hint: clocks may remain elevated, try sudo nvoc -o 0",
             "0 unlock_gpu_clocks",
             "out: gpu clocks: reset",
             "0 unlock_mem_clocks",
             "err: error[mem clocks]: invalid argument",
-            "0 set_gpu_offset 0",
-            "err: error[gpu offset]: invalid argument",
-            "err:   hint: clocks may remain elevated, try sudo nvoc -o 0",
             "0 set_mem_offset 0",
             "out: mem offset: reset",
             "0 reset_power_limit",
@@ -769,12 +881,21 @@ mod clock_record {
     }
 
     #[test]
-    fn is_about_the_clocks_and_not_the_settings_after_them() {
+    fn is_about_the_clocks_and_not_the_other_settings() {
         for (args, expected) in [(APPLY, LOCKED), ("reset", UNLOCKED)] {
             let world = fail(&[(0, "set_gpu_offset", NvmlError::InvalidArgument)]);
             assert!(!run(&world, 1, args).1);
             assert_eq!(world.record(0), expected);
         }
+    }
+
+    #[test]
+    fn is_left_alone_if_lowering_the_offset_fails() {
+        let mut world = with_offset(856);
+        assert!(run(&world, 1, "-c 200,2800").1);
+        world.fail = vec![(0, "set_gpu_offset", NvmlError::InvalidArgument)];
+        assert!(!run(&world, 1, "-c 200,3090 -o 0").1);
+        assert_eq!(world.record(0), LOCKED);
     }
 
     #[test]

@@ -158,12 +158,17 @@ fn preview_subprocess() {
         if case == "5" {
             args.extend(["--xbar-msvdd-offset", "5", "--sys-msvdd-offset", "-5"]);
         }
-        if case == "1000" {
+        if matches!(case.as_str(), "2" | "1000") {
             args.extend(["-c", "100,3000", "-o", "10", "-m", "-20", "-p", "90"]);
+        }
+        if case == "-1000" {
+            args.extend(["-c", "100,3000", "-o", "900"]);
         }
         let config = crate::cli::Config::try_from_iter(args).unwrap();
         let calls = Cell::new(0);
-        Installed::with_fixture(|owner| {
+        // Scenario 18 has no valid power limits, which also hides the current offset.
+        let scenario = if case == "2" { 18 } else { 0 };
+        Installed::with_fixture(scenario, |owner| {
             let result = crate::run_config(config, |spec, params| {
                 crate::gpu::experimental::preview_with(owner, spec, params, |device, offset| {
                     let fake = Fake::new();
@@ -219,6 +224,10 @@ fn preview_subprocess() {
         ("5", "read-only for this device (PCI 10de:2d19)"),
         ("-1000", "xbar offset: -1000MHz (dry run)"),
         ("1000", "power limit: 90% (517W)"),
+        (
+            "2",
+            "error[gpu 0]: experimental NVML: invalid or unavailable power limits",
+        ),
         ("1001", "outside driver range"),
         ("2147483647", "overflows"),
         ("1", "XBAR domain is missing"),
@@ -248,6 +257,18 @@ fn preview_subprocess() {
         );
         if offset == "1" {
             assert!(log.contains("xbar offset: +1MHz (dry run)"), "{log}");
+        }
+        // The mock has a graphics offset of 856.
+        let clocks_first = "clocks: 100-3000MHz (dry run)\ngpu offset: +900MHz (dry run)\n";
+        assert_eq!(log.contains(clocks_first), offset == "-1000", "{log}");
+        let offset_first = "gpu offset: +10MHz (dry run)\nclocks: 100-3000MHz (dry run)\n";
+        assert_eq!(log.contains(offset_first), offset == "1000", "{log}");
+        if offset == "2" {
+            let fallback = "clocks: 100-3000MHz (dry run)\ngpu offset: +10MHz (dry run)\n";
+            assert!(
+                log.contains(fallback) && !log.contains("power limit:"),
+                "{log}"
+            );
         }
         if offset == "1000" {
             for legacy in [

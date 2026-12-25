@@ -25,6 +25,8 @@ pub trait Gpu: Copy {
     ) -> std::result::Result<crate::rm::ClockRecord, crate::rm::StateError>;
 
     fn power_info(self) -> Result<PowerInfo>;
+    /// The core offset the card has now, in MHz.
+    fn gpu_offset(self) -> Result<i32>;
     fn lock_gpu_clocks(self, min: u32, max: u32) -> Result<()>;
     fn unlock_gpu_clocks(self) -> Result<()>;
     fn unlock_mem_clocks(self) -> Result<()>;
@@ -70,6 +72,10 @@ impl Gpu for NvmlDevice {
 
     fn power_info(self) -> Result<PowerInfo> {
         domain::get_power_info(self)
+    }
+
+    fn gpu_offset(self) -> Result<i32> {
+        nvml::device_get_clock_offsets(self, NvmlClockType::Graphics).map(|o| o.clockOffsetMHz)
     }
 
     fn lock_gpu_clocks(self, min: u32, max: u32) -> Result<()> {

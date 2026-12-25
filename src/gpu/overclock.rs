@@ -5,13 +5,14 @@ use crate::gpu::control::Gpu;
 use crate::gpu::outcome::{Outcome, Report, Setting, Status};
 use crate::AppError;
 
-/// Stops at the first failure and reports the settings after it as skipped.
-pub fn apply<D: Gpu>(
-    device: D,
+/// The requested settings in the order to write them. A core offset may only be stable with
+/// its clock lock, so a lower offset goes before the clocks and any other after them.
+/// `current_offset` is only called if both are requested. If it is `None`, clocks go first.
+pub fn ordered(
     params: &OverclockParams,
-    report: Report<'_>,
-) -> Result<(), AppError> {
-    let settings = [
+    current_offset: impl FnOnce() -> Option<i32>,
+) -> Vec<Setting> {
+    let mut settings = [
         params
             .clocks
             .map(|(min, max)| Setting::LockGpuClocks { min, max }),
@@ -22,8 +23,22 @@ pub fn apply<D: Gpu>(
             watts: None,
         }),
     ];
+    if let (Some(_), Some(new)) = (params.clocks, params.graphics_offset) {
+        if current_offset().is_some_and(|current| new < current) {
+            settings.swap(0, 1);
+        }
+    }
+    settings.into_iter().flatten().collect()
+}
+
+/// Stops at the first failure and reports the settings after it as skipped.
+pub fn apply<D: Gpu>(
+    device: D,
+    params: &OverclockParams,
+    report: Report<'_>,
+) -> Result<(), AppError> {
     let mut result = Ok(());
-    for setting in settings.into_iter().flatten() {
+    for setting in ordered(params, || device.gpu_offset().ok()) {
         if result.is_err() {
             report(Outcome {
                 setting,

@@ -78,7 +78,7 @@ fn live_get_cannot_qualify_an_unknown_set_contract() {
     ] {
         let (mut held, fake, signals) = live_fixture(|_| {});
         let snapshot = clock_domains::inspect_live(&held.device).unwrap();
-        crate::rm::Installed::with_fixture(|owner| {
+        crate::rm::Installed::with_fixture(0, |owner| {
             assert!(live::assess(snapshot.profile, "999.42", owner.by_index(0).unwrap()).is_err())
         });
         let result = live::LivePermit::admit(&mut held, contract, xbar(1), || {
