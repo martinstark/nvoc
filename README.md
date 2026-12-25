@@ -205,8 +205,13 @@ The JSON also has the offset ranges NVML reports for `-o` and `-m`, as
 `xbar_offset_min_mhz`, `xbar_offset_max_mhz`, `sys_offset_min_mhz` and
 `sys_offset_max_mhz` are the limits nvoc enforces for `-x` and `-y`. They come
 from the driver, like the current offsets, and are `null` when those cannot be
-read. A range does not mean that nvoc can write on this driver, `--dry-run`
-checks that.
+read.
+
+`xbar_msvdd_offset_min_mv`, `xbar_msvdd_offset_max_mv`, `sys_msvdd_offset_min_mv`
+and `sys_msvdd_offset_max_mv` are the limits for `-xm` and `-ym`. They are nvoc's
+own, and `null` if nvoc does not write that voltage on this card or cannot read it.
+
+A range does not mean that nvoc can write on this driver, `--dry-run` checks that.
 
 `gpu_clock_lock` is the clock lock (`-c` or `reset`) that nvoc last applied:
 
@@ -265,7 +270,7 @@ nvoc list --json
 ```
 $ nvoc capabilities
 version: 0.4.0
-features: apply.json, experimental.json, experimental.offsets, info.experimental_ranges, info.gpu_clock_lock, info.offset_ranges, reset.json
+features: apply.json, experimental.json, experimental.offsets, info.experimental_ranges, info.gpu_clock_lock, info.msvdd_ranges, info.offset_ranges, reset.json
 ```
 
 ```bash

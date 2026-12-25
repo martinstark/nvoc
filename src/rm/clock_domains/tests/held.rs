@@ -335,6 +335,8 @@ fn ordinary_offset_info_only_reads_configuration() {
                         msvdd_request_uv: Some(20123)
                     },
                     range_mhz: Some((-1000, 1000)),
+                    // Readable, but the layout is not one that nvoc writes.
+                    msvdd_range_mv: None,
                 }),
                 Some(Configured {
                     offsets: Offsets {
@@ -342,6 +344,7 @@ fn ordinary_offset_info_only_reads_configuration() {
                         msvdd_request_uv: Some(-5000)
                     },
                     range_mhz: Some((-1000, 125)),
+                    msvdd_range_mv: None,
                 })
             ])
         );

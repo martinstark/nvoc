@@ -140,13 +140,16 @@ pub(crate) fn configured_offsets(device: NvmlDevice) -> Option<[Option<Configure
     result
 }
 
-fn read_offsets<T: Transport>(device: &MappedDevice<T>) -> Option<[Option<Configured>; 2]> {
+pub(super) fn read_offsets<T: Transport>(
+    device: &MappedDevice<T>,
+) -> Option<[Option<Configured>; 2]> {
     let snapshot = inspect_group(device, false).ok()?;
     Some([1, 2].map(|id| {
         let domain = snapshot.domains.iter().find(|d| d.id == Some(id))?;
         Some(Configured {
             offsets: domain.offsets?,
             range_mhz: domain.offset_range_mhz,
+            msvdd_range_mv: snapshot.msvdd_range_mv(),
         })
     }))
 }

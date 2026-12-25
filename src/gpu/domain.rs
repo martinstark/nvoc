@@ -20,6 +20,8 @@ pub(crate) struct Configured {
     pub offsets: Offsets,
     /// The frequency offsets a write accepts, from the same query.
     pub range_mhz: Option<(i32, i32)>,
+    /// The voltage offsets a write accepts. None if it refuses them on this card.
+    pub msvdd_range_mv: Option<(i32, i32)>,
 }
 
 /// Power information for a GPU device
