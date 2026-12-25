@@ -1,57 +1,56 @@
 //! GPU overclocking operations
 
 use crate::cli::OverclockParams;
-use crate::gpu::power::apply_power_limit;
-use crate::nvml::{
-    device_set_clock_offset, device_set_gpu_locked_clocks, device_set_memory_vf_offset,
-    NvmlClockType, NvmlDevice, NvmlPerfState,
-};
+use crate::gpu::control::Gpu;
+use crate::gpu::outcome::{Outcome, Report, Setting, Status};
 use crate::AppError;
 
-fn apply_clocks(device: NvmlDevice, clocks: (u32, u32), dry_run: bool) -> Result<(), AppError> {
-    let (min, max) = clocks;
-    if dry_run {
-        println!("clocks: {min}-{max}MHz (dry run)");
-        return Ok(());
+/// The requested settings in the order to write them. A core offset may only be stable with
+/// its clock lock, so a lower offset goes before the clocks and any other after them.
+/// `current_offset` is only called if both are requested. If it is `None`, clocks go first.
+pub fn ordered(
+    params: &OverclockParams,
+    current_offset: impl FnOnce() -> Option<i32>,
+) -> Vec<Setting> {
+    let mut settings = [
+        params
+            .clocks
+            .map(|(min, max)| Setting::LockGpuClocks { min, max }),
+        params.graphics_offset.map(Setting::GpuOffset),
+        params.memory_offset.map(Setting::MemOffset),
+        params.power_limit.map(|percent| Setting::PowerLimit {
+            percent,
+            watts: None,
+        }),
+    ];
+    if let (Some(_), Some(new)) = (params.clocks, params.graphics_offset) {
+        if current_offset().is_some_and(|current| new < current) {
+            settings.swap(0, 1);
+        }
     }
-    device_set_gpu_locked_clocks(device, min, max).map_err(|e| AppError::new("clocks", e))?;
-    println!("clocks: {min}-{max}MHz");
-    Ok(())
+    settings.into_iter().flatten().collect()
 }
 
-fn apply_graphics_offset(device: NvmlDevice, offset: i32, dry_run: bool) -> Result<(), AppError> {
-    if dry_run {
-        println!("gpu offset: {:+}MHz (dry run)", offset);
-        return Ok(());
+/// Stops at the first failure and reports the settings after it as skipped.
+pub fn apply<D: Gpu>(
+    device: D,
+    params: &OverclockParams,
+    report: Report<'_>,
+) -> Result<(), AppError> {
+    let mut result = Ok(());
+    for setting in ordered(params, || device.gpu_offset().ok()) {
+        if result.is_err() {
+            report(Outcome {
+                setting,
+                status: Status::Skipped,
+            });
+            continue;
+        }
+        let outcome = Outcome::run(device, setting, params.dry_run);
+        if let Status::Failed(e) = &outcome.status {
+            result = Err(AppError::msg(setting.label(), e.clone()));
+        }
+        report(outcome);
     }
-    device_set_clock_offset(device, NvmlClockType::Graphics, NvmlPerfState::P0, offset)
-        .map_err(|e| AppError::new("gpu offset", e))?;
-    println!("gpu offset: {:+}MHz", offset);
-    Ok(())
-}
-
-fn apply_memory_offset(device: NvmlDevice, offset: i32, dry_run: bool) -> Result<(), AppError> {
-    if dry_run {
-        println!("mem offset: {:+}MHz (dry run)", offset);
-        return Ok(());
-    }
-    device_set_memory_vf_offset(device, offset).map_err(|e| AppError::new("mem offset", e))?;
-    println!("mem offset: {:+}MHz", offset);
-    Ok(())
-}
-
-pub fn apply(device: NvmlDevice, params: &OverclockParams) -> Result<(), AppError> {
-    if let Some(clocks) = params.clocks {
-        apply_clocks(device, clocks, params.dry_run)?;
-    }
-    if let Some(offset) = params.graphics_offset {
-        apply_graphics_offset(device, offset, params.dry_run)?;
-    }
-    if let Some(offset) = params.memory_offset {
-        apply_memory_offset(device, offset, params.dry_run)?;
-    }
-    if let Some(percentage) = params.power_limit {
-        apply_power_limit(device, percentage, params.dry_run)?;
-    }
-    Ok(())
+    result
 }

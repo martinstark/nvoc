@@ -1,6 +1,6 @@
 //! Optional read-only RM information, kept separate from ordinary NVML collection.
 
-use super::domain::Offsets;
+use super::domain::{Configured, Offsets};
 use crate::{json, nvml::NvmlDevice};
 
 pub struct AdvancedInfo(Result<Details, Failure>);
@@ -16,6 +16,7 @@ struct Details {
     rm_device: u32,
     rm_subdevice: u32,
     domain_mask: u32,
+    msvdd_range_mv: Option<(i32, i32)>,
     domains: Vec<Domain>,
 }
 
@@ -61,13 +62,17 @@ struct Failure {
 }
 
 impl AdvancedInfo {
-    pub(super) fn configured_offsets(&self) -> Option<[Option<Offsets>; 2]> {
+    pub(super) fn configured_offsets(&self) -> Option<[Option<Configured>; 2]> {
         let details = self.0.as_ref().ok()?;
         Some([1, 2].map(|id| {
             let domain = details.domains.iter().find(|d| d.id == Some(id))?;
-            Some(Offsets {
-                frequency_khz: domain.frequency_offset_khz?,
-                msvdd_request_uv: domain.msvdd_request_uv,
+            Some(Configured {
+                offsets: Offsets {
+                    frequency_khz: domain.frequency_offset_khz?,
+                    msvdd_request_uv: domain.msvdd_request_uv,
+                },
+                range_mhz: domain.range,
+                msvdd_range_mv: details.msvdd_range_mv,
             })
         }))
     }
@@ -98,6 +103,7 @@ impl From<(String, crate::rm::Snapshot)> for Details {
     fn from((driver, snapshot): (String, crate::rm::Snapshot)) -> Self {
         Self {
             driver,
+            msvdd_range_mv: snapshot.msvdd_range_mv(),
             profile: snapshot.profile.name().into(),
             pci: snapshot.identity.pci.to_string(),
             uuid: snapshot.identity.uuid,

@@ -1,11 +1,35 @@
 //! Read-only planning. No journal, observer or SET entry point.
 use super::{
-    clock_domains::direct::Request,
+    clock_domains::direct::{GroupError, Request},
     held::{read_live, LiveObservation},
     Selected,
 };
+use crate::gpu::outcome::Setting;
 
-pub(crate) fn offsets(device: Selected<'_>, requested: Request) -> Result<String, String> {
+#[derive(Debug)]
+pub(crate) struct Preview {
+    /// One for each target of an apply. A reset can have more.
+    pub lines: Vec<String>,
+    pub summary: String,
+    pub targets: Vec<Setting>,
+    /// What to write before a clock lock.
+    pub safer: Option<Request>,
+}
+
+impl Preview {
+    pub(crate) fn text(&self) -> String {
+        let summary = std::iter::once(&self.summary);
+        let lines: Vec<&str> = self.lines.iter().chain(summary).map(|l| &**l).collect();
+        lines.join("\n")
+    }
+}
+
+/// Whether the group no longer has the requested values. `false` if it cannot be read.
+pub(crate) fn changed(device: Selected<'_>, written: Request) -> bool {
+    read_live(device).is_ok_and(|observation| observation.snapshot.differs(written))
+}
+
+pub(crate) fn offsets(device: Selected<'_>, requested: Request) -> Result<Preview, GroupError> {
     let observation = read_live(device).map_err(|error| error.to_string())?;
     let plan = observation.snapshot.live_plan(requested)?;
     describe(
@@ -28,27 +52,36 @@ pub(super) fn describe(
     plan: super::clock_domains::direct::Plan,
     check_set: impl FnOnce() -> Result<(), String>,
     check_tuning: impl FnOnce() -> Result<(), String>,
-) -> Result<String, String> {
+) -> Result<Preview, GroupError> {
     let needs_write = plan.needs_write(&observation.snapshot);
-    let mut lines = plan.preview;
-    lines.push(format!(
-        "layout {:?}, driver {}",
-        observation.snapshot.profile, observation.driver
-    ));
+    let targets = plan.settings();
+    let mut preview = Preview {
+        lines: plan.preview,
+        summary: format!(
+            "layout {:?}, driver {}",
+            observation.snapshot.profile, observation.driver
+        ),
+        targets,
+        safer: plan.safer,
+    };
     let result = match plan.blocker {
         Some(reason) => Err(reason),
         None if needs_write => check_set(),
         None => Ok(()),
     };
-    result
-        .and_then(|_| check_tuning())
-        .map_err(|reason| format!("{}\nwrite unavailable: {reason}", lines.join("\n")))?;
-    lines.push(if needs_write {
-        "experimental: SET implementation recognized, write access untested".into()
+    if let Err(reason) = result.and_then(|_| check_tuning()) {
+        return Err(GroupError {
+            preview: Some(preview.text()),
+            targets: Some(preview.targets),
+            ..reason.into()
+        });
+    }
+    preview.summary += if needs_write {
+        "\nexperimental: SET implementation recognized, write access untested"
     } else {
-        "experimental: no write needed".into()
-    });
-    Ok(lines.join("\n"))
+        "\nexperimental: no write needed"
+    };
+    Ok(preview)
 }
 
 pub(crate) fn verify_reset(

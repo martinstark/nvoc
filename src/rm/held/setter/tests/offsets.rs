@@ -1,6 +1,11 @@
 use super::execution::Temp;
 use super::*;
-use crate::rm::notifications::EventSource;
+use crate::gpu::outcome::{Domain, Setting};
+use crate::rm::{
+    clock_domains::{direct::Plan, ControlLayout},
+    notifications::EventSource,
+    GroupError, Written,
+};
 
 type PollHook = Box<dyn FnMut(usize)>;
 
@@ -78,7 +83,7 @@ fn live_get_cannot_qualify_an_unknown_set_contract() {
     ] {
         let (mut held, fake, signals) = live_fixture(|_| {});
         let snapshot = clock_domains::inspect_live(&held.device).unwrap();
-        crate::rm::Installed::with_fixture(|owner| {
+        crate::rm::Installed::with_fixture(0, |owner| {
             assert!(live::assess(snapshot.profile, "999.42", owner.by_index(0).unwrap()).is_err())
         });
         let result = live::LivePermit::admit(&mut held, contract, xbar(1), || {
@@ -188,10 +193,14 @@ fn absolute_offset_reopens_and_zeroes_instead_of_replaying_a_baseline() {
             Ok(Box::new(Source(signals)))
         })
         .unwrap();
+        let mut written = Written::No;
         assert_eq!(
-            permit.execute(&mut held, &lock, || Ok(())).unwrap(),
+            permit
+                .execute(&mut held, &lock, &mut written, || Ok(()))
+                .unwrap(),
             before != expected
         );
+        assert_eq!(written, Written::Yes);
         held.close().unwrap();
         let state = fake.0.borrow();
         assert_eq!(state.sets.len(), usize::from(before != expected));
@@ -222,8 +231,9 @@ fn direct_set_never_retries_or_claims_unverified_success() {
             signals.pending.set(libc::POLLIN);
         }
         let calls = Cell::new(0);
+        let mut written = Written::No;
         let result = permit
-            .execute(&mut held, &lock, || {
+            .execute(&mut held, &lock, &mut written, || {
                 calls.set(calls.get() + 1);
                 if (case == 4 && calls.get() == 1) || (case == 5 && calls.get() == 2) {
                     return Err("unexpected NVML change".into());
@@ -240,6 +250,12 @@ fn direct_set_never_retries_or_claims_unverified_success() {
             }),
             "{result}"
         );
+        let expected = if attempted {
+            Written::Unknown
+        } else {
+            Written::No
+        };
+        assert_eq!(written, expected);
         assert_eq!(fake.0.borrow().sets.len(), usize::from(attempted));
         let _ = held.close();
     }
@@ -269,6 +285,324 @@ fn mixed_request_only_adopts_requested_legacy_fields() {
     let conflict = clock_domains::inspect_live(&held.device).unwrap();
     assert!(clock_domains::check_legacy_changes(&before, &conflict, offsets).is_err());
     held.close().unwrap();
+}
+
+/// The fake card as NVML shows it. `tuning` changes with the ordinary settings.
+struct FakeCard<'a> {
+    tuning: &'a Cell<([i32; 2], [u32; 4])>,
+    signals: Rc<Signals>,
+}
+
+impl live::Card for FakeCard<'_> {
+    fn tuning(&self) -> Result<([i32; 2], [u32; 4]), String> {
+        Ok(self.tuning.get())
+    }
+    fn assess(&self, _: ControlLayout, _: &str) -> Result<live::Contract, String> {
+        Ok(candidate())
+    }
+    fn events(&self) -> Result<Box<dyn EventSource>, RmError> {
+        Ok(Box::new(Source(self.signals.clone())))
+    }
+}
+
+/// Returns the result of a change with `-o 50 -p`, and how many times the group was written.
+fn change(
+    request: crate::rm::Request,
+    legacy: Result<(), &str>,
+    setup: impl FnOnce(&mut State),
+) -> (Result<Plan, GroupError>, usize) {
+    let temp = Temp::new();
+    let store = temp.open().unwrap();
+    let lock = store.lock(UUID).unwrap();
+    let (held, fake, signals) = live_fixture(setup);
+    let tuning = Cell::new(([0, 0], [1, 2, 3, 4]));
+    let card = FakeCard {
+        tuning: &tuning,
+        signals,
+    };
+    let result = live::change(
+        held,
+        &lock,
+        request,
+        [Some(50), None],
+        Some(9),
+        card,
+        |_, _| {
+            assert!(fake.0.borrow().sets.is_empty(), "the group goes last");
+            legacy?;
+            put(&mut fake.0.borrow_mut().control, 0x48, 50_000);
+            tuning.set(([50, 0], [9, 2, 3, 4]));
+            Ok(())
+        },
+    );
+    let sets = fake.0.borrow().sets.len();
+    (result, sets)
+}
+
+#[test]
+fn change_reports_what_happened_to_the_group() {
+    const CLOSE: &str = "RM close failed: ";
+    let target = |mhz| Some(vec![Setting::Domain(Domain::XbarOffset, mhz)]);
+    for unclosed in [false, true] {
+        // 0 is what the card already has.
+        for (mhz, legacy, action, written, error) in [
+            (0, Ok(()), None, Written::Yes, None),
+            (100, Ok(()), None, Written::Yes, None),
+            (0, Err("legacy"), None, Written::No, Some("legacy")),
+            (100, Err("legacy"), None, Written::No, Some("legacy")),
+            (
+                100,
+                Ok(()),
+                Some(Action::Ignore),
+                Written::Unknown,
+                Some("SET outcome uncertain: full control readback mismatch"),
+            ),
+        ] {
+            let submitted = mhz != 0 && legacy.is_ok();
+            let (result, sets) = change(xbar(mhz), legacy, |state| {
+                state.fail_free = unclosed;
+                state.actions.extend(action);
+            });
+            assert_eq!(sets, usize::from(submitted));
+            let e = match result {
+                Ok(plan) => {
+                    assert!(error.is_none() && !unclosed);
+                    assert_eq!(Some(plan.settings()), target(mhz));
+                    continue;
+                }
+                Err(e) => e,
+            };
+            assert_eq!((e.written, &e.targets), (written, &target(mhz)));
+            assert_eq!(e.unclosed.is_some(), unclosed);
+            let start = error.unwrap_or("offsets verified");
+            if unclosed {
+                assert!(e.reason.starts_with(&format!("{start}, {CLOSE}")), "{e}");
+                assert!(e.reason.ends_with(e.unclosed.as_ref().unwrap()));
+            } else {
+                assert_eq!(e.reason, start);
+            }
+        }
+    }
+    let (result, sets) = change(xbar(1001), Ok(()), |_| {});
+    let e = result.unwrap_err();
+    assert!(e.reason.contains("outside driver range"), "{e}");
+    assert_eq!((e.written, e.targets, sets), (Written::No, None, 0));
+}
+
+const XBAR: usize = 0x88;
+const SYS: usize = 0x108;
+
+fn both(xbar_mhz: i32, sys_mhz: i32) -> crate::rm::Request {
+    crate::rm::Request::Set {
+        xbar_mhz: Some(xbar_mhz),
+        sys_mhz: Some(sys_mhz),
+        xbar_mv: None,
+        sys_mv: None,
+    }
+}
+
+/// `[xbar, sys, xbar msvdd, sys msvdd]` in MHz and mV.
+const FIELDS: [usize; 4] = [XBAR, SYS, 0x90, 0x110];
+
+fn put_offsets(control: &mut [u8], offsets: [i32; 4]) {
+    for (at, value) in FIELDS.into_iter().zip(offsets) {
+        put(control, at, (value * 1000) as u32);
+    }
+}
+
+fn set([xbar_mhz, sys_mhz, xbar_mv, sys_mv]: [Option<i32>; 4]) -> crate::rm::Request {
+    crate::rm::Request::Set {
+        xbar_mhz,
+        sys_mhz,
+        xbar_mv,
+        sys_mv,
+    }
+}
+
+#[test]
+fn safer_values_are_lower_frequencies_and_higher_voltages() {
+    let (held, _, _) = live_fixture(|s| put_offsets(&mut s.control, [100, -50, 10, -10]));
+    let snapshot = clock_domains::inspect_live(&held.device).unwrap();
+    for (request, safer) in [
+        ([Some(100), Some(-50), Some(10), Some(-10)], [None; 4]),
+        ([Some(101), Some(-49), Some(9), Some(-11)], [None; 4]),
+        (
+            [Some(99), Some(-51), Some(11), Some(-9)],
+            [Some(99), Some(-51), Some(11), Some(-9)],
+        ),
+        (
+            [Some(99), Some(-49), Some(9), Some(-9)],
+            [Some(99), None, None, Some(-9)],
+        ),
+        (
+            [Some(101), Some(-51), Some(11), Some(-11)],
+            [None, Some(-51), Some(11), None],
+        ),
+        ([Some(99), None, None, None], [Some(99), None, None, None]),
+        ([None, Some(-51), None, None], [None, Some(-51), None, None]),
+        ([None, None, Some(11), None], [None, None, Some(11), None]),
+        ([None, None, None, Some(-9)], [None, None, None, Some(-9)]),
+        ([None, None, Some(9), None], [None; 4]),
+    ] {
+        let plan = snapshot.live_plan(set(request)).unwrap();
+        let expected = (safer != [None; 4]).then_some(set(safer));
+        assert_eq!(
+            format!("{:?}", plan.safer),
+            format!("{expected:?}"),
+            "{request:?}"
+        );
+    }
+    let reset = snapshot.live_plan(crate::rm::Request::Reset).unwrap();
+    assert!(reset.safer.is_none());
+    for (xbar, sys, differs) in [(100, -50, false), (99, -50, true), (100, -49, true)] {
+        assert_eq!(snapshot.differs(both(xbar, sys)), differs);
+    }
+    held.close().unwrap();
+}
+
+/// Two changes under one lock, as an apply with a clock lock makes them.
+#[test]
+fn safer_part_is_written_first() {
+    const NOW: [i32; 4] = [100, 0, 10, 0];
+    let temp = Temp::new();
+    let store = temp.open().unwrap();
+    let lock = store.lock(UUID).unwrap();
+    let names = [
+        Domain::XbarOffset,
+        Domain::SysOffset,
+        Domain::XbarMsvdd,
+        Domain::SysMsvdd,
+    ];
+    // What the card has after the first write, and what another program makes of it.
+    for (request, between, other) in [
+        // Frequency and voltage down, then up.
+        ([Some(0), None, Some(5), None], [0, 0, 10, 0], None),
+        ([Some(150), None, Some(20), None], [100, 0, 20, 0], None),
+        // One domain each way.
+        ([Some(0), Some(50), Some(20), Some(-5)], [0, 0, 20, 0], None),
+        (
+            [Some(150), Some(-50), Some(5), Some(5)],
+            [100, -50, 10, 5],
+            None,
+        ),
+        // One value, and nothing left for the last write.
+        ([None, None, Some(20), None], [100, 0, 20, 0], None),
+        ([Some(0), None, None, None], [0, 0, 10, 0], None),
+        // The first write is undone, or a value of the last one becomes less safe.
+        ([Some(0), Some(50), None, None], [0, 0, 10, 0], Some(NOW)),
+        ([None, None, Some(20), None], [100, 0, 20, 0], Some(NOW)),
+        (
+            [Some(0), Some(50), None, None],
+            [0, 0, 10, 0],
+            Some([0, 60, 10, 0]),
+        ),
+        (
+            [Some(0), None, Some(5), None],
+            [0, 0, 10, 0],
+            Some([0, 0, 0, 0]),
+        ),
+    ] {
+        let tuning = Cell::new(([0, 0], [1, 2, 3, 4]));
+        let (held, fake, signals) = live_fixture(|s| put_offsets(&mut s.control, NOW));
+        let mut expected = fake.0.borrow().control.clone();
+        let snapshot = clock_domains::inspect_live(&held.device).unwrap();
+        let safer = snapshot.live_plan(set(request)).unwrap().safer.unwrap();
+        let card = FakeCard {
+            tuning: &tuning,
+            signals,
+        };
+        live::change(held, &lock, safer, [None; 2], None, card, |_, _| Ok(())).unwrap();
+        put_offsets(&mut expected, between);
+        assert_eq!(fake.0.borrow().sets, [expected.clone()], "{request:?}");
+
+        let start = other.unwrap_or(between);
+        put_offsets(&mut expected, start);
+        let (held, fake, signals) = live_fixture(|s| s.control = expected.clone());
+        let card = FakeCard {
+            tuning: &tuning,
+            signals,
+        };
+        let all = set(request);
+        let mut seen = None;
+        live::change(held, &lock, all, [None; 2], None, card, |pending, safer| {
+            assert!(fake.0.borrow().sets.is_empty());
+            seen = Some((pending.to_vec(), safer));
+            Ok(())
+        })
+        .unwrap();
+        let (mut pending, safer) = seen.unwrap();
+        assert_eq!(safer, other.is_some(), "{request:?}");
+        let mut left: Vec<_> = (0..4)
+            .filter(|i| request[*i].is_some_and(|v| v != start[*i]))
+            .map(|i| Setting::Domain(names[i], request[i].unwrap()))
+            .collect();
+        for settings in [&mut pending, &mut left] {
+            settings.sort_by_key(|s| format!("{s:?}"));
+        }
+        assert_eq!(pending, left);
+        let end: Vec<_> = (0..4).map(|i| request[i].unwrap_or(start[i])).collect();
+        put_offsets(&mut expected, end.try_into().unwrap());
+        assert_eq!(fake.0.borrow().control, expected);
+        assert_eq!(fake.0.borrow().sets.len(), usize::from(!left.is_empty()));
+    }
+}
+
+#[test]
+fn change_stops_if_something_else_changes_the_card() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum When {
+        Preflight,
+        NoTuning,
+        OtherTuning,
+        OtherControl,
+    }
+    use When::*;
+    const TUNING: &str = "unexpected NVML offset or power readback, skipping experimental offsets";
+    let temp = Temp::new();
+    let store = temp.open().unwrap();
+    let lock = store.lock(UUID).unwrap();
+    // 0 is what the card already has, so there is no write whose own checks could stop it.
+    for (when, mhz, error) in [
+        (Preflight, 100, "clock group changed during preflight"),
+        (NoTuning, 0, TUNING),
+        (NoTuning, 100, TUNING),
+        (OtherTuning, 0, TUNING),
+        (OtherControl, 0, "unexpected RM change during NVML tuning"),
+        (OtherControl, 100, "unexpected RM change during NVML tuning"),
+    ] {
+        let (held, fake, signals) = live_fixture(|_| {});
+        if when == Preflight {
+            let fake = fake.clone();
+            *signals.on_poll.borrow_mut() = Some(Box::new(move |polls| {
+                if polls == 1 {
+                    fake.0.borrow_mut().control[0x38] ^= 1;
+                }
+            }));
+        }
+        let tuning = Cell::new(([0, 0], [1, 2, 3, 4]));
+        let card = FakeCard {
+            tuning: &tuning,
+            signals,
+        };
+        let offsets = [Some(50), None];
+        let result = live::change(held, &lock, xbar(mhz), offsets, None, card, |_, _| {
+            assert!(when != Preflight, "the ordinary settings must not run");
+            put(&mut fake.0.borrow_mut().control, 0x48, 50_000);
+            match when {
+                NoTuning => {}
+                OtherTuning => tuning.set(([50, 7], [1, 2, 3, 4])),
+                _ => tuning.set(([50, 0], [1, 2, 3, 4])),
+            }
+            if when == OtherControl {
+                fake.0.borrow_mut().control[0x38] ^= 1;
+            }
+            Ok(())
+        });
+        let e = result.unwrap_err();
+        assert!(e.reason.contains(error), "{e}");
+        assert_eq!(e.written, Written::No);
+        assert!(fake.0.borrow().sets.is_empty());
+    }
 }
 
 // Literal R615 capture locations, independent of the planner and decoder.
@@ -314,7 +648,10 @@ fn direct_all_offset_combinations_preserve_other_rails_and_submit_once() {
             Ok(Box::new(Source(signals)))
         })
         .unwrap();
-        assert!(permit.execute(&mut held, &lock, || Ok(())).unwrap());
+        let mut written = Written::No;
+        assert!(permit
+            .execute(&mut held, &lock, &mut written, || Ok(()))
+            .unwrap());
         held.close().unwrap();
         assert_eq!(fake.0.borrow().sets, [expected], "mask {bits}");
     }
@@ -494,6 +831,48 @@ fn desktop_5090_voltage_is_model_based_and_rechecked_before_set() {
 }
 
 #[test]
+fn info_has_the_voltage_limits_of_a_write() {
+    use crate::rm::Request;
+    for (pci_id, swapped, writable) in [
+        (Some(0x2b85_10de), false, true),
+        (Some(0x2d05_10de), false, true),
+        (Some(0x2b85_10de), true, false),
+        (Some(0x2d19_10de), false, false),
+        (None, false, false),
+    ] {
+        let (mut held, _, _) = live_fixture(|s| {
+            s.pci_id = pci_id;
+            if swapped {
+                put(&mut s.info, 0x30 + 0x180 + 4, 4);
+                put(&mut s.info, 0x30 + 3 * 0x180 + 4, 2);
+            }
+        });
+        let snapshot = held.checked_snapshot().unwrap();
+        held.device.pci_id = pci_id;
+        let info = clock_domains::read_offsets(&held.device).unwrap();
+        for (index, domain) in info.into_iter().enumerate() {
+            let accepts = |mv| {
+                let mv = [0, 1].map(|i| (i == index).then_some(mv));
+                let request = Request::Set {
+                    xbar_mhz: None,
+                    sys_mhz: None,
+                    xbar_mv: mv[0],
+                    sys_mv: mv[1],
+                };
+                let plan = snapshot.live_plan(request);
+                plan.and_then(Plan::writable).is_ok()
+            };
+            let range = domain.unwrap().msvdd_range_mv;
+            assert_eq!(range.is_some(), writable, "{pci_id:x?}");
+            let (min, max) = range.unwrap_or((0, 0));
+            assert_eq!([min, max].map(accepts), [writable; 2]);
+            assert_eq!([min - 1, max + 1].map(accepts), [false; 2]);
+        }
+        held.close().unwrap();
+    }
+}
+
+#[test]
 fn desktop_msvdd_apply_and_reset_preserve_the_other_rail() {
     use crate::rm::Request;
     let request = Request::Set {
@@ -530,6 +909,13 @@ fn desktop_msvdd_apply_and_reset_preserve_the_other_rail() {
         let snapshot = clock_domains::inspect_live(&held.device).unwrap();
         let repeat = snapshot.live_plan(request).unwrap().writable().unwrap();
         assert!(repeat.preview.iter().all(|line| line.contains("no change")));
+        assert_eq!(
+            repeat.settings(),
+            [
+                Setting::Domain(Domain::XbarMsvdd, 5),
+                Setting::Domain(Domain::SysMsvdd, -5)
+            ]
+        );
         let reset = snapshot
             .live_plan(Request::Reset)
             .unwrap()
@@ -540,6 +926,16 @@ fn desktop_msvdd_apply_and_reset_preserve_the_other_rail() {
         put(&mut expected, 0x88, 0);
         put(&mut expected, 0x108, 0);
         assert_eq!(reset.image.as_slice(), expected);
+        assert_eq!(
+            reset.settings(),
+            [
+                Domain::XbarOffset,
+                Domain::XbarMsvdd,
+                Domain::SysOffset,
+                Domain::SysMsvdd
+            ]
+            .map(|domain| Setting::Domain(domain, 0))
+        );
         held.close().unwrap();
     }
 }

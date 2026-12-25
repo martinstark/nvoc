@@ -72,8 +72,9 @@ pub(crate) struct Selected<'a> {
 
 impl Installed {
     #[cfg(test)]
-    pub(crate) fn with_fixture(run: impl FnOnce(Self)) {
-        let mock = crate::rm::probe::provenance::tests::Mock::new(&["-DMOCK_COUNT=2"]);
+    pub(crate) fn with_fixture(scenario: u32, run: impl FnOnce(Self)) {
+        let scenario = format!("-DOWNER_SCENARIO={scenario}");
+        let mock = crate::rm::probe::provenance::tests::Mock::new(&["-DMOCK_COUNT=2", &scenario]);
         let image = VerifiedLibrary::installed_mock(&mock, SYMBOLS).unwrap();
         run(Self::start(image).unwrap());
         assert_eq!(mock.events(), "CISD");
@@ -189,7 +190,8 @@ impl Selected<'_> {
     pub(in crate::rm) fn clock_abi(self, driver: &str) -> std::result::Result<(), String> {
         self.image.clock_abi(driver).map_err(error)
     }
-    pub(in crate::rm) fn tuning(self) -> std::result::Result<([i32; 2], [u32; 4]), String> {
+    /// `[graphics, memory]` offsets in MHz and the power limits in mW.
+    pub(crate) fn tuning(self) -> std::result::Result<([i32; 2], [u32; 4]), String> {
         let mut c = self.collector().map_err(error)?;
         let graphics = c.offset(0).ok_or("graphics offset unavailable")?;
         let memory = c.offset(2).ok_or("memory offset unavailable")?;

@@ -1,9 +1,10 @@
 //! Independent SET qualification for an observed, selected GPU.
 //! The private GET ABI does not advertise an equivalent SET contract.
 use super::*;
+use crate::gpu::outcome::Setting;
 use crate::rm::{
     clock_domains::{
-        direct::{Plan, Request},
+        direct::{GroupError, Plan, Request, Written},
         ControlLayout,
     },
     notifications::{EventSource, Lease},
@@ -90,7 +91,7 @@ impl LivePermit {
         self,
         held: &mut Held<T, E>,
     ) -> Result<(), RmError> {
-        self.dispatch(held, &mut false)
+        self.dispatch(held, &mut Written::No)
     }
 
     /// The caller cannot supply replacement control bytes. Consume the permit
@@ -98,7 +99,7 @@ impl LivePermit {
     fn dispatch<T: Transport, E: Environment>(
         mut self,
         held: &mut Held<T, E>,
-        attempted: &mut bool,
+        written: &mut Written,
     ) -> Result<(), RmError> {
         self.check(held)?;
         let fresh = held.checked_snapshot()?;
@@ -115,7 +116,7 @@ impl LivePermit {
         }
         held.poll_observer()?;
         self.check(held)?;
-        *attempted = true;
+        *written = Written::Unknown;
         // SAFETY: this single-use permit owns a validated fixed-size group
         // bound to this exact lease, mapped subdevice and fresh preimage.
         unsafe {
@@ -129,6 +130,7 @@ impl LivePermit {
         self,
         held: &mut Held<T, E>,
         lock: &crate::rm::lock::LockedGpu<'_>,
+        written: &mut Written,
         verify_tuning: impl Fn() -> Result<(), String>,
     ) -> Result<bool, String> {
         lock.check_owner().map_err(|e| e.to_string())?;
@@ -138,11 +140,9 @@ impl LivePermit {
             return Err("wrong GPU lock".into());
         }
         let changed = self.before.raw_control() != expected;
-        let mut attempted = false;
         let result = (|| {
             verify_tuning()?;
-            self.dispatch(held, &mut attempted)
-                .map_err(|e| e.to_string())?;
+            self.dispatch(held, written).map_err(|e| e.to_string())?;
             if !changed {
                 return Ok(false);
             }
@@ -155,14 +155,16 @@ impl LivePermit {
             held.poll_observer().map_err(|e| e.to_string())?;
             Ok(true)
         })();
-        result.map_err(|error: String| {
-            let phase = if attempted {
-                "SET outcome uncertain"
-            } else {
-                "SET not submitted"
-            };
-            format!("{phase}: {error}")
-        })
+        result
+            .inspect(|_| *written = Written::Yes)
+            .map_err(|error: String| {
+                let phase = if *written == Written::Unknown {
+                    "SET outcome uncertain"
+                } else {
+                    "SET not submitted"
+                };
+                format!("{phase}: {error}")
+            })
     }
 
     fn check<T: Transport, E: Environment>(&self, held: &Held<T, E>) -> Result<(), RmError> {
@@ -194,37 +196,71 @@ impl Contract {
     }
 }
 
+/// What a change of the group needs besides the held RM client.
+pub(super) trait Card {
+    /// `[graphics, memory]` offsets in MHz and the power limits in mW.
+    fn tuning(&self) -> Result<([i32; 2], [u32; 4]), String>;
+    fn assess(&self, layout: ControlLayout, driver: &str) -> Result<Contract, String>;
+    fn events(&self) -> Result<Box<dyn EventSource>, RmError>;
+}
+
+impl Card for crate::rm::Selected<'_> {
+    fn tuning(&self) -> Result<([i32; 2], [u32; 4]), String> {
+        (*self).tuning()
+    }
+    fn assess(&self, layout: ControlLayout, driver: &str) -> Result<Contract, String> {
+        assess(layout, driver, *self)
+    }
+    fn events(&self) -> Result<Box<dyn EventSource>, RmError> {
+        Ok(Box::new(crate::rm::notifications::NativeSource::open()?))
+    }
+}
+
 /// Only this process's fresh control image is eligible. A reset is simply
 /// another absolute request with a zero offset, never a saved-group replay.
+/// `legacy` runs before the write. It gets the settings that the write will change, and
+/// whether that moves one to the safe side.
 pub(crate) fn set_offset(
     mut selected: crate::rm::Selected<'_>,
-    lock: &mut crate::rm::lock::LockedGpu<'_>,
+    lock: &crate::rm::lock::LockedGpu<'_>,
     request: Request,
     offsets: [Option<i32>; 2],
     power_mw: Option<u32>,
-    legacy: impl FnOnce() -> Result<(), String>,
-) -> Result<Plan, String> {
-    use crate::rm::notifications::NativeSource;
+    legacy: impl FnOnce(&[Setting], bool) -> Result<(), String>,
+) -> Result<Plan, GroupError> {
     lock.check_journals().map_err(|e| e.to_string())?;
     let initial = selected.probe().map_err(|e| e.to_string())?;
     if !initial.identity.uuid.eq_ignore_ascii_case(lock.uuid()) {
-        return Err("selected NVML device identity changed".into());
+        return Err("selected NVML device identity changed".to_owned().into());
     }
     let clock = ClockGuard::new(initial.clock).map_err(|e| e.to_string())?;
     let device =
         MappedDevice::open_selected(initial.identity.clone()).map_err(|e| e.to_string())?;
-    let mut held = Held::from_parts(device, selected, initial, clock);
+    let held = Held::from_parts(device, selected, initial, clock);
+    change(held, lock, request, offsets, power_mw, selected, legacy)
+}
+
+pub(super) fn change<T: Transport, E: Environment>(
+    mut held: Held<T, E>,
+    lock: &crate::rm::lock::LockedGpu<'_>,
+    request: Request,
+    offsets: [Option<i32>; 2],
+    power_mw: Option<u32>,
+    selected: impl Card,
+    legacy: impl FnOnce(&[Setting], bool) -> Result<(), String>,
+) -> Result<Plan, GroupError> {
+    let mut targets = None;
+    let mut written = Written::No;
     let result = (|| {
         let start = held.checked_snapshot().map_err(|e| e.to_string())?;
         let plan = start.live_plan(request)?.writable()?;
+        targets = Some(plan.settings());
         let permit = if !plan.needs_write(&start) {
             None
         } else {
-            let contract = assess(start.profile, &held.initial.driver, selected)?;
-            let permit = LivePermit::admit(&mut held, contract, request, || {
-                Ok(Box::new(NativeSource::open()?))
-            })
-            .map_err(|e| e.to_string())?;
+            let contract = selected.assess(start.profile, &held.initial.driver)?;
+            let permit = LivePermit::admit(&mut held, contract, request, || selected.events())
+                .map_err(|e| e.to_string())?;
             if permit.before.raw_control() != start.raw_control() {
                 return Err("clock group changed during preflight".into());
             }
@@ -239,7 +275,7 @@ pub(crate) fn set_offset(
         if let Some(mw) = power_mw {
             tuning.1[0] = mw;
         }
-        legacy()?;
+        legacy(&plan.pending, plan.safer.is_some())?;
         if selected.tuning()? != tuning {
             return Err(
                 "unexpected NVML offset or power readback, skipping experimental offsets".into(),
@@ -248,23 +284,32 @@ pub(crate) fn set_offset(
         let fresh = held.checked_snapshot().map_err(|e| e.to_string())?;
         clock_domains::check_legacy_changes(&start, &fresh, offsets).map_err(|e| e.to_string())?;
         let Some(mut permit) = permit else {
+            written = Written::Yes;
             return Ok(plan);
         };
         // Rebuild only after independently checking the legacy changes.
         let plan = fresh.live_plan(request)?.writable()?;
         permit.request = plan.image;
         permit.before = fresh;
-        permit.execute(&mut held, lock, || {
+        permit.execute(&mut held, lock, &mut written, || {
             if selected.tuning()? != tuning {
                 return Err("graphics, memory or power changed".into());
             }
             Ok(())
         })?;
-        Ok(plan)
+        Ok::<_, String>(plan)
     })();
-    match (result, held.close()) {
-        (result, Ok(())) => result,
-        (Ok(_), Err(e)) => Err(format!("offsets verified, RM close failed: {e}")),
-        (Err(error), Err(e)) => Err(format!("{error}, RM close failed: {e}")),
-    }
+    let unclosed = held.close().err().map(|e| format!("RM close failed: {e}"));
+    let reason = match (result, &unclosed) {
+        (Ok(plan), None) => return Ok(plan),
+        (Err(error), None) => error,
+        (Ok(_), Some(e)) => format!("offsets verified, {e}"),
+        (Err(error), Some(e)) => format!("{error}, {e}"),
+    };
+    Err(GroupError {
+        targets,
+        written,
+        unclosed,
+        ..reason.into()
+    })
 }

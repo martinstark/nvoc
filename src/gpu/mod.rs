@@ -10,6 +10,8 @@ use crate::nvml::{
 };
 
 pub mod advanced;
+pub mod clock_lock;
+pub mod control;
 
 pub mod domain;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -19,14 +21,20 @@ pub mod experimental {
     pub fn preview(
         _: &crate::cli::Devices,
         _: &crate::cli::OverclockParams,
+        _: Option<&mut Vec<super::outcome::GpuResult>>,
     ) -> Result<(), crate::AppError> {
-        Err(crate::AppError::msg(
-            "xbar",
-            "XBAR/SYS preview requires Linux x86_64".into(),
-        ))
+        Err(
+            crate::AppError::msg("xbar", "XBAR/SYS preview requires Linux x86_64".into())
+                .or_kind(crate::ErrorKind::Unsupported),
+        )
     }
 }
 pub mod info;
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+pub mod outcome;
 pub mod overclock;
 pub mod power;
 pub mod reset;
@@ -66,7 +74,7 @@ pub fn init_nvml() -> std::result::Result<(), crate::AppError> {
 }
 
 pub fn init_with_cleanup() -> std::result::Result<CleanupGuard, crate::AppError> {
-    init_nvml()?;
+    init_nvml().map_err(|e| e.or_kind(crate::ErrorKind::Driver))?;
     Ok(CleanupGuard)
 }
 
@@ -146,6 +154,7 @@ pub fn resolve_devices(
         },
         |device| device_get_name(device).map_err(error),
     )
+    .map_err(|e| e.or_kind(crate::ErrorKind::Device))
 }
 
 pub(crate) fn resolve_with<D: Copy>(

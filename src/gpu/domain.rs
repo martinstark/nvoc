@@ -14,6 +14,16 @@ pub(crate) struct Offsets {
     pub msvdd_request_uv: Option<i32>,
 }
 
+/// What `info` shows of the XBAR or SYS domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Configured {
+    pub offsets: Offsets,
+    /// The frequency offsets a write accepts, from the same query.
+    pub range_mhz: Option<(i32, i32)>,
+    /// The voltage offsets a write accepts. None if it refuses them on this card.
+    pub msvdd_range_mv: Option<(i32, i32)>,
+}
+
 /// Power information for a GPU device
 #[derive(Debug, Clone)]
 pub struct PowerInfo {
@@ -65,10 +75,11 @@ pub fn get_power_usage_watts(device: NvmlDevice) -> Result<u32> {
     Ok(mw_to_w(power_mw))
 }
 
-/// Reset power limit to default
-pub fn reset_power_limit(device: NvmlDevice) -> Result<()> {
+/// Reset power limit to default and return it in watts
+pub fn reset_power_limit(device: NvmlDevice) -> Result<u32> {
     let default_mw = nvml::device_get_power_default_limit(device)?;
-    nvml::device_set_power_limit(device, default_mw)
+    nvml::device_set_power_limit(device, default_mw)?;
+    Ok(mw_to_w(default_mw))
 }
 
 #[inline]

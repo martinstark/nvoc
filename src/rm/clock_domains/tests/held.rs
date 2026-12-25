@@ -1,4 +1,5 @@
 use super::*;
+use crate::gpu::outcome::{Domain, Setting};
 use crate::rm::{
     held::{Environment, Probe},
     lifecycle::ClockSample,
@@ -122,10 +123,16 @@ fn unchanged_reset_skips_set_recognition_but_keeps_other_checks() {
     let reset = || obs.snapshot.live_plan(direct::Request::Reset).unwrap();
     let no_set = || panic!("unchanged reset checked SET");
     let preview = describe(&obs, reset(), no_set, || Ok(())).unwrap();
-    assert!(preview.contains("experimental: no write needed"));
-    assert!(!preview.contains("SET implementation recognized"));
+    assert!(preview.text().contains("experimental: no write needed"));
+    assert!(!preview.text().contains("SET implementation recognized"));
+    let zero = [Domain::XbarOffset, Domain::SysOffset].map(|d| Setting::Domain(d, 0));
+    assert_eq!(preview.targets, zero);
     let error = describe(&obs, reset(), no_set, || Err("tuning unavailable".into())).unwrap_err();
-    assert!(error.contains("tuning unavailable"));
+    assert_eq!(error.reason, "tuning unavailable");
+    assert_eq!(error.targets.as_deref(), Some(&zero[..]));
+    assert!(error
+        .to_string()
+        .ends_with("\nwrite unavailable: tuning unavailable"));
     let unsupported = obs
         .snapshot
         .live_plan(direct::Request::Set {
@@ -138,6 +145,7 @@ fn unchanged_reset_skips_set_recognition_but_keeps_other_checks() {
     assert!(!unsupported.needs_write(&obs.snapshot));
     assert!(describe(&obs, unsupported, no_set, || Ok(()))
         .unwrap_err()
+        .reason
         .contains("read-only"));
 }
 
@@ -158,14 +166,23 @@ fn preview_subprocess() {
         if case == "5" {
             args.extend(["--xbar-msvdd-offset", "5", "--sys-msvdd-offset", "-5"]);
         }
-        if case == "1000" {
+        if matches!(case.as_str(), "2" | "1000") {
             args.extend(["-c", "100,3000", "-o", "10", "-m", "-20", "-p", "90"]);
+        }
+        if case == "-1000" {
+            args.extend(["-c", "100,3000", "-o", "900"]);
+        }
+        if case == "7" {
+            args.push("--json");
         }
         let config = crate::cli::Config::try_from_iter(args).unwrap();
         let calls = Cell::new(0);
-        Installed::with_fixture(|owner| {
-            let result = crate::run_config(config, |spec, params| {
-                crate::gpu::experimental::preview_with(owner, spec, params, |device, offset| {
+        // Scenario 18 has no valid power limits, which also hides the current offset.
+        let scenario = if case == "2" { 18 } else { 0 };
+        Installed::with_fixture(scenario, |owner| {
+            let result = crate::run_config(config, |spec, params, json| {
+                let emit = &crate::Line::print;
+                let plan = |device: crate::rm::Selected<'_>, offset| {
                     let fake = Fake::new();
                     calls.set(calls.get() + 1);
                     // Both groups begin at zero. Inject a missing XBAR on only
@@ -202,28 +219,20 @@ fn preview_subprocess() {
                         },
                         || Ok(()),
                     )
-                })
+                };
+                crate::gpu::experimental::preview_with(owner, spec, params, json, emit, plan)
             });
             assert_eq!(
                 result.is_ok(),
-                matches!(case.as_str(), "0" | "-1000" | "1000")
+                matches!(case.as_str(), "0" | "7" | "-1000" | "1000")
             );
         });
         assert_eq!(calls.get(), 2);
         assert_eq!(RUNTIME_OPENS.load(std::sync::atomic::Ordering::Relaxed), 0);
         return;
     }
-    for (offset, expected) in [
-        ("0", "experimental: no write needed"),
-        ("6", "write unavailable: unrecognized SET implementation"),
-        ("5", "read-only for this device (PCI 10de:2d19)"),
-        ("-1000", "xbar offset: -1000MHz (dry run)"),
-        ("1000", "power limit: 90% (517W)"),
-        ("1001", "outside driver range"),
-        ("2147483647", "overflows"),
-        ("1", "XBAR domain is missing"),
-    ] {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let run = |offset| {
+        std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "rm::clock_domains::tests::held::preview_subprocess",
@@ -231,7 +240,32 @@ fn preview_subprocess() {
             ])
             .env(CASE, offset)
             .output()
-            .unwrap();
+            .unwrap()
+    };
+    let json = run("7");
+    let stdout = String::from_utf8(json.stdout).unwrap();
+    assert!(json.status.success() && json.stderr.is_empty(), "{stdout}");
+    let results = r#""results":[{"setting":"xbar_offset","status":"preview","requested_mhz":7}]}"#;
+    assert_eq!(stdout.matches(results).count(), 2, "{stdout}");
+    assert!(
+        !stdout.contains("Mock GPU") && !stdout.contains("dry run"),
+        "{stdout}"
+    );
+    for (offset, expected) in [
+        ("0", "experimental: no write needed"),
+        ("6", "write unavailable: unrecognized SET implementation"),
+        ("5", "read-only for this device (PCI 10de:2d19)"),
+        ("-1000", "xbar offset: -1000MHz (dry run)"),
+        ("1000", "power limit: 90% (517W)"),
+        (
+            "2",
+            "error[gpu 0]: experimental NVML: invalid or unavailable power limits",
+        ),
+        ("1001", "outside driver range"),
+        ("2147483647", "overflows"),
+        ("1", "XBAR domain is missing"),
+    ] {
+        let output = run(offset);
         let log = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -248,6 +282,23 @@ fn preview_subprocess() {
         );
         if offset == "1" {
             assert!(log.contains("xbar offset: +1MHz (dry run)"), "{log}");
+        }
+        // The mock has a graphics offset of 856.
+        let clocks_first = "clocks: 100-3000MHz (dry run)\ngpu offset: +900MHz (dry run)\n";
+        assert_eq!(log.contains(clocks_first), offset == "-1000", "{log}");
+        // Zero is what it has for XBAR.
+        let at = |text| log.find(text);
+        if let (Some(xbar), Some(clocks)) = (at("xbar offset: "), at("clocks: ")) {
+            assert_eq!(xbar < clocks, offset == "-1000", "{log}");
+        }
+        let offset_first = "gpu offset: +10MHz (dry run)\nclocks: 100-3000MHz (dry run)\n";
+        assert_eq!(log.contains(offset_first), offset == "1000", "{log}");
+        if offset == "2" {
+            let fallback = "clocks: 100-3000MHz (dry run)\ngpu offset: +10MHz (dry run)\n";
+            assert!(
+                log.contains(fallback) && !log.contains("power limit:"),
+                "{log}"
+            );
         }
         if offset == "1000" {
             for legacy in [
@@ -270,6 +321,7 @@ fn ordinary_offset_info_only_reads_configuration() {
         {
             let mut state = fake.0.borrow_mut();
             put_u32(&mut state.control, 0x3c + 5 * 0x40 + 12, (-1250i32) as u32);
+            put_u32(&mut state.info, 0x30 + 31 * 0x180 + 0x28, 125);
             if !valid {
                 state.control[4] ^= 1;
             }
@@ -277,13 +329,22 @@ fn ordinary_offset_info_only_reads_configuration() {
         assert_eq!(
             read_offsets(&device),
             valid.then_some([
-                Some(Offsets {
-                    frequency_khz: -1250,
-                    msvdd_request_uv: Some(20123)
+                Some(Configured {
+                    offsets: Offsets {
+                        frequency_khz: -1250,
+                        msvdd_request_uv: Some(20123)
+                    },
+                    range_mhz: Some((-1000, 1000)),
+                    // Readable, but the layout is not one that nvoc writes.
+                    msvdd_range_mv: None,
                 }),
-                Some(Offsets {
-                    frequency_khz: 100000,
-                    msvdd_request_uv: Some(-5000)
+                Some(Configured {
+                    offsets: Offsets {
+                        frequency_khz: 100000,
+                        msvdd_request_uv: Some(-5000)
+                    },
+                    range_mhz: Some((-1000, 125)),
+                    msvdd_range_mv: None,
                 })
             ])
         );
@@ -352,6 +413,9 @@ fn sys_uses_its_own_range_and_sparse_slot() {
     };
     let plan = obs.plan(request(Some(125)), Default::default()).unwrap();
     assert_eq!(read_u32(&plan.image, at), 125000);
+    // Info shows the same limit.
+    let [_, sys] = read_offsets(&device).unwrap();
+    assert_eq!(sys.unwrap().range_mhz, Some((-1000, 125)));
     assert_eq!(read_u32(&plan.image, at + 8) as i32, -5000);
     assert!(obs.plan(request(Some(126)), Default::default()).is_err());
     put_u32(&mut fake.0.borrow_mut().control, at, 125001);
@@ -398,7 +462,10 @@ fn info_and_advanced_select_the_same_rail_by_pci_id() {
                 msvdd_request_uv: expected[i],
             })
         });
-        assert_eq!(read_offsets(&device), Some(offsets));
+        assert_eq!(
+            read_offsets(&device).unwrap().map(|d| Some(d?.offsets)),
+            offsets
+        );
         let advanced = inspect_live(&device).unwrap();
         assert_eq!(
             advanced

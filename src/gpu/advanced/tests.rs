@@ -12,6 +12,7 @@ fn fixture() -> AdvancedInfo {
         rm_device: 5,
         rm_subdevice: 2,
         domain_mask: 6,
+        msvdd_range_mv: Some((-50, 50)),
         domains: vec![
             Domain {
                 slot: 1,
@@ -250,9 +251,13 @@ fn unknown_rail_keeps_configured_frequency() {
     info.0.as_mut().ok().unwrap().domains[0].msvdd_request_uv = None;
     assert_eq!(
         info.configured_offsets().unwrap()[0],
-        Some(Offsets {
-            frequency_khz: -1,
-            msvdd_request_uv: None,
+        Some(Configured {
+            offsets: Offsets {
+                frequency_khz: -1,
+                msvdd_request_uv: None,
+            },
+            range_mhz: Some((-1000, 1000)),
+            msvdd_range_mv: Some((-50, 50)),
         })
     );
     assert!(info.render_human().contains("MSVDD request: n/a"));

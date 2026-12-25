@@ -11,8 +11,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod clock_record;
+pub(crate) use clock_record::ClockRecord;
+
 #[derive(Debug)]
-pub(super) enum StateError {
+pub(crate) enum StateError {
     Io(io::Error),
     Invalid(&'static str),
     Busy,
@@ -57,6 +60,15 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// The start of every file name of this GPU.
+fn gpu_name(uuid: &str) -> Result<String, StateError> {
+    validate_uuid(uuid)?;
+    Ok(format!(
+        "gpu-{}",
+        digest(uuid.to_ascii_lowercase().as_bytes())
+    ))
+}
+
 pub(in crate::rm) struct Store {
     _directory: File,
     anchored: PathBuf,
@@ -97,18 +109,44 @@ fn check_directory(file: &File, owner: u32, private: bool) -> Result<(), StateEr
     Ok(())
 }
 
-fn check_file(file: &File, owner: u32) -> Result<(), StateError> {
+fn check_file(file: &File, owner: u32, private: bool) -> Result<(), StateError> {
     let metadata = file.metadata()?;
+    let forbidden = if private { 0o077 } else { 0o022 };
     if !metadata.is_file()
         || metadata.uid() != owner
         || metadata.nlink() != 1
-        || metadata.permissions().mode() & 0o077 != 0
+        || metadata.permissions().mode() & forbidden != 0
     {
         return Err(StateError::Invalid(
             "unsafe state file type, ownership, links, or permissions",
         ));
     }
     Ok(())
+}
+
+/// Open `parent/name` and return it with a path that keeps pointing to it.
+fn open_child(
+    parent: &Path,
+    name: &str,
+    owner: u32,
+    private: bool,
+    create: bool,
+) -> Result<(File, PathBuf), StateError> {
+    let parent = open_directory(parent)?;
+    check_directory(&parent, owner, false)?;
+    let path = PathBuf::from(format!("/proc/self/fd/{}/{name}", parent.as_raw_fd()));
+    if create {
+        let mode = if private { 0o700 } else { 0o755 };
+        match DirBuilder::new().mode(mode).create(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        };
+    }
+    let directory = open_directory(&path)?;
+    check_directory(&directory, owner, private)?;
+    let anchored = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+    Ok((directory, anchored))
 }
 
 #[cfg(test)]
@@ -126,17 +164,7 @@ impl Store {
     }
 
     fn open_in(parent: &Path, owner: u32) -> Result<Self, StateError> {
-        let parent = open_directory(parent)?;
-        check_directory(&parent, owner, false)?;
-        let path = PathBuf::from(format!("/proc/self/fd/{}/nvoc", parent.as_raw_fd()));
-        match DirBuilder::new().mode(0o700).create(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        };
-        let directory = open_directory(&path)?;
-        check_directory(&directory, owner, true)?;
-        let anchored = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        let (directory, anchored) = open_child(parent, "nvoc", owner, true, true)?;
         Ok(Self {
             _directory: directory,
             anchored,
@@ -159,8 +187,7 @@ impl Store {
     }
 
     pub(in crate::rm) fn lock(&self, uuid: &str) -> Result<LockedGpu<'_>, StateError> {
-        validate_uuid(uuid)?;
-        let name = format!("gpu-{}", digest(uuid.to_ascii_lowercase().as_bytes()));
+        let name = gpu_name(uuid)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -169,7 +196,7 @@ impl Store {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(self.anchored.join(format!("{name}.lock")))?;
-        check_file(&file, self.owner)?;
+        check_file(&file, self.owner, true)?;
         if file.metadata()?.len() != 0 {
             return Err(StateError::Invalid("lock file contains unexpected data"));
         }
@@ -253,4 +280,4 @@ impl LockedGpu<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::rm) mod tests;

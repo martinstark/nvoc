@@ -1,5 +1,6 @@
 //! Absolute XBAR and SYS requests on the current GPU control group.
 use super::*;
+use crate::gpu::outcome::{Domain as Name, Setting};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Request {
@@ -24,6 +25,9 @@ impl VoltageSupport {
     }
 }
 
+/// The voltage offsets that nvoc writes, on either domain. The driver reports no range.
+const MSVDD_RANGE_MV: (i32, i32) = (-50, 50);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field {
     Frequency,
@@ -38,16 +42,78 @@ struct Patch {
     raw: i32,
 }
 
+impl Patch {
+    fn setting(&self) -> Setting {
+        let name = match (self.id, self.field) {
+            (1, Field::Frequency) => Name::XbarOffset,
+            (1, Field::Msvdd) => Name::XbarMsvdd,
+            (_, Field::Frequency) => Name::SysOffset,
+            (_, Field::Msvdd) => Name::SysMsvdd,
+        };
+        Setting::Domain(name, self.raw / 1000)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Plan {
     pub(in crate::rm) image: [u8; CONTROL_SIZE],
     targets: Vec<Patch>,
+    /// The settings that the card does not have yet.
+    pub pending: Vec<Setting>,
+    /// The part that moves to the safe side.
+    pub(in crate::rm) safer: Option<Request>,
     pub report: Vec<String>,
     pub(in crate::rm) preview: Vec<String>,
     pub(in crate::rm) blocker: Option<String>,
 }
 
+/// Whether the group has the requested values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Written {
+    No,
+    /// Submitted, but the driver reported an error or the readback did not match.
+    Unknown,
+    Yes,
+}
+
+#[derive(Debug)]
+pub(crate) struct GroupError {
+    pub reason: String,
+    /// What a dry run shows before the reason.
+    pub preview: Option<String>,
+    /// What would be set, if nvoc got as far as a plan.
+    pub targets: Option<Vec<Setting>>,
+    pub written: Written,
+    /// Also in `reason`. Set if closing the driver connection failed as well.
+    pub unclosed: Option<String>,
+}
+
+impl From<String> for GroupError {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            preview: None,
+            targets: None,
+            written: Written::No,
+            unclosed: None,
+        }
+    }
+}
+
+impl std::fmt::Display for GroupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(preview) = &self.preview {
+            write!(f, "{preview}\nwrite unavailable: ")?;
+        }
+        f.write_str(&self.reason)
+    }
+}
+
 impl Plan {
+    pub(crate) fn settings(&self) -> Vec<Setting> {
+        self.targets.iter().map(Patch::setting).collect()
+    }
+
     pub(in crate::rm) fn needs_write(&self, snapshot: &Snapshot) -> bool {
         self.image != snapshot.raw_control()
     }
@@ -70,7 +136,7 @@ impl Plan {
 }
 
 impl Snapshot {
-    pub(in crate::rm) fn live_plan(&self, request: Request) -> Result<Plan, String> {
+    fn voltage_support(&self) -> VoltageSupport {
         // Model evidence and the wire layout are independent requirements.
         // Never try another rail if the driver rejects this one.
         let expected_layout = self.profile == ControlLayout::V35
@@ -80,8 +146,17 @@ impl Snapshot {
                 .iter()
                 .map(|d| d.id)
                 .eq([0, 1, 4, 2, 20, 19, 21, 6, 3].map(Some));
+        VoltageSupport([msvdd_field(self.pci_id).is_some() && expected_layout; 2])
+    }
+
+    /// The limits of a voltage request. None if this card blocks one.
+    pub(crate) fn msvdd_range_mv(&self) -> Option<(i32, i32)> {
+        (self.voltage_support().0 == [true; 2]).then_some(MSVDD_RANGE_MV)
+    }
+
+    pub(in crate::rm) fn live_plan(&self, request: Request) -> Result<Plan, String> {
         let mapped = msvdd_field(self.pci_id).is_some();
-        let mut plan = self.plan(request, VoltageSupport([mapped && expected_layout; 2]))?;
+        let mut plan = self.plan(request, self.voltage_support())?;
         if let Some(message) = &mut plan.blocker {
             match self.pci_id {
                 Some(_) if mapped => message.push_str(" (unexpected domain layout)"),
@@ -99,6 +174,49 @@ impl Snapshot {
         Ok(plan)
     }
 
+    /// Whether the card does not have the requested values.
+    pub(in crate::rm) fn differs(&self, request: Request) -> bool {
+        self.live_plan(request)
+            .is_ok_and(|plan| plan.needs_write(self))
+    }
+
+    /// The values of `request` that move to the safe side: a lower frequency offset or a
+    /// higher voltage offset.
+    fn safer(&self, request: Request) -> Option<Request> {
+        let Request::Set {
+            xbar_mhz,
+            sys_mhz,
+            xbar_mv,
+            sys_mv,
+        } = request
+        else {
+            return None;
+        };
+        let now = |id| self.domains.iter().find(|d| d.id == Some(id))?.offsets;
+        let raw = |value: &i32| i64::from(*value) * 1000;
+        let lower = |mhz: Option<i32>, now: Option<Offsets>| {
+            mhz.filter(|v| now.is_some_and(|now| raw(v) < now.frequency_khz.into()))
+        };
+        let higher = |mv: Option<i32>, now: Option<Offsets>| {
+            let now = now.and_then(|now| now.msvdd_request_uv);
+            mv.filter(|v| now.is_some_and(|now| raw(v) > now.into()))
+        };
+        let (xbar, sys) = (now(1), now(2));
+        let values = [
+            lower(xbar_mhz, xbar),
+            lower(sys_mhz, sys),
+            higher(xbar_mv, xbar),
+            higher(sys_mv, sys),
+        ];
+        let [xbar_mhz, sys_mhz, xbar_mv, sys_mv] = values;
+        values.iter().any(Option::is_some).then_some(Request::Set {
+            xbar_mhz,
+            sys_mhz,
+            xbar_mv,
+            sys_mv,
+        })
+    }
+
     pub(in crate::rm) fn plan(
         &self,
         request: Request,
@@ -110,6 +228,8 @@ impl Snapshot {
                 .try_into()
                 .map_err(|_| "invalid control size")?,
             targets: vec![],
+            pending: vec![],
+            safer: self.safer(request),
             report: vec![],
             preview: vec![],
             blocker: None,
@@ -168,7 +288,7 @@ impl Snapshot {
                         format!("{name} msvdd"),
                         "mV",
                         current.msvdd_request_uv,
-                        (-50, 50),
+                        MSVDD_RANGE_MV,
                         "nvoc policy",
                     ),
                 };
@@ -199,7 +319,11 @@ impl Snapshot {
                 let line = format!("{label} offset: {value:+}{unit}");
                 plan.preview.push(format!("{line} (dry run)\n{label}: configured {:+}{unit}, {source} {min:+}..{max:+}{unit} ({action})", f64::from(old)/1000.0));
                 plan.report.push(line);
-                plan.targets.push(Patch { id, at, raw, field });
+                let patch = Patch { id, at, raw, field };
+                if old != raw {
+                    plan.pending.push(patch.setting());
+                }
+                plan.targets.push(patch);
                 plan.image[at..at + 4].copy_from_slice(&raw.to_le_bytes());
             }
         }
