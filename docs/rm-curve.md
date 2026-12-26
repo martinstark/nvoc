@@ -22,7 +22,11 @@ On that one GPU, idle, reading the curve after each step:
 | `-m 3000` on a flattened curve, with a build that did not refuse it | NVML offset 856: every point went back to +856, and the reported top rose from 2820 to 4095 MHz. NVML offset 0: every point went to 0 |
 | `-m 3000` on a flattened curve, current build | Refused, curve unchanged |
 | `curve --reset` with `-o 856` active | Every point stored 0, but NVML still reported 856. `-m` without `-o` was then refused |
-| `reset` and `reset --experimental` on a flattened curve | Every point stored 0 |
+| `-o 0` alone, and `-c 200,2860 -o 0 -m 3000`, on an edited curve with NVML at 0 | Every point stored 0. With `-c`, the offset was written before the clock lock |
+| `-c 200,2860 -o 500` after `curve --reset`, with NVML still at 856 | The clock lock was written first, then every point stored +500 |
+| `--flatten 900mV` with `-o 500` active | Reported 2460 MHz from 900 mV up |
+| `reset` on a flattened curve and with plain `-o 856` | Every point stored 0. The offsets were cleared before the clock lock was released |
+| `reset --experimental` on a flattened curve | The same, after XBAR, SYS and the curve were cleared |
 
 The two `-m` results fit one explanation: `-m` rewrites every point from the graphics
 offset that NVML reports.
@@ -32,9 +36,9 @@ Not tested:
 - stability, clocks and voltages under load
 - suspend and reboot
 - `-y`, `-xm` and `-ym` on an edited curve
-- `-o 0 -m` on an edited curve in one command. The one-edit test ran after a reset instead
 - `--file`, edits of single points, and offsets other than the ones above
 - the boot service below
+- a step that fails, and the clock lock that nvoc then keeps. These ran on a simulated GPU only
 - any other GPU, board or driver
 
 ## Model
@@ -169,7 +173,7 @@ warning[curve]: points up to 790mV store 0 and may be overwritten
 With `--json`, warnings are in `gpus[].warnings` instead, and the setting that was refused
 is `failed` while all others are `skipped`.
 
-There is no warning with `-o 0`, and both resets treat such a table as unedited.
+There is no warning with `-o 0`, and `reset --experimental` needs no curve step for it.
 A uniform edit within 15 MHz of the graphics offset is not recognized as an edit.
 
 | Command | With point edits in place |
@@ -178,28 +182,50 @@ A uniform edit within 15 MHz of the graphics offset is not recognized as an edit
 | `-o 0` | Applied, then the curve is read and leftover offsets are a warning. This can remove a flatten and so raise the top of the curve |
 | `-m N`, also `-m 0` or the current value | Refused in the same way, because it puts the NVML graphics offset back in every point |
 | `-o 0 -m N` | Applied like `-o 0`. The graphics offset is set first, so `-m` puts 0 in every point |
-| `-m N` with every point at 0 | Refused if NVML still reports a graphics offset more than 15 MHz from 0. Pass `-o` as well, `-o 0` for stock. If that offset cannot be read, it warns and continues |
+| `-m N` with every point at 0 | Refused if NVML still reports a graphics offset more than 15 MHz from 0. Pass `-o` as well, `-o 0` for stock. If that offset cannot be read, it warns and continues, also if every point stores the same other offset |
 | `-c`, `-p`, `-x` | Applied without looking at the curve. They left it unchanged when [tested](#what-was-tested) |
 | `-y`, `-xm`, `-ym` | Applied without looking at the curve. Whether they disturb it was not tested |
-| `reset` | Graphics offset 0, memory offset 0, then a curve read. The GPU clock lock is released only if no point stores a positive offset. Then memory clocks and power limit. Leftover offsets are an error |
-| `reset --experimental` | XBAR/SYS, then one write that clears the points, then as `reset` |
+| `reset` | See [resets](#resets). It has no curve step, but `-o 0` should clear the points |
+| `reset --experimental` | The same, with one write that clears the points before it |
 
-Both resets also use this order if every point stores 0 while NVML still reports a
-graphics offset. If that offset could not be zeroed, the memory offset step may put it
-back in every point, and the clock lock then has to stay.
+If the curve cannot be read, `-o` and `-m` print a warning and continue as if there were
+no point edits.
 
-Otherwise, without point edits, these commands work as before. Both resets then read the curve
-once more at the end.
+With `-c` and `-o` in one command, the lower core offset goes before the clocks, and a higher
+one after them. "Lower" is compared with the highest offset that a point stores. If the curve
+cannot be read, it is compared with what NVML reports, and the order can then be wrong if the
+two differ, for example after `curve --reset`.
 
-If the curve cannot be read:
+### Resets
 
-- `-o`, `-m` and `reset` print a warning and continue as if there were no point edits.
-- `reset --experimental` sends no curve write. It clears both offsets first and
-  releases the GPU clock lock only if the curve can be read by then and no point stores
-  a positive offset. It reports `curve state unknown` and exits 1. If it kept the lock
-  because the curve is still unreadable, plain `nvoc reset` releases it.
+Both use the same order for every curve:
 
-All of them stay silent if the driver has no such interface for the GPU.
+1. `reset --experimental` only: XBAR and SYS, then the points if there are point edits
+2. graphics offset 0, memory offset 0
+3. GPU clocks unlocked, unless a point still stores a positive offset, however small
+4. memory clocks, power limit
+5. a last read of the curve. Leftover offsets are an error
+
+- If the lock is kept, `gpu clocks` fails with the reason. The other steps are still tried.
+- If the graphics offset can never be cleared, run `sudo nvoc curve --experimental --reset`,
+  then `sudo nvoc reset`. Neither reset has a curve step for what `-o` stored.
+- If the graphics offset could not be cleared, setting the memory offset could put it back in
+  points that are lower now. Then `mem offset` is not reset and fails with that reason.
+- If the curve cannot be read, step 3 uses the graphics offset that NVML reports. It counts
+  as 0 if NVML does not support one.
+- If that cannot be read either, plain `reset` unlocks, but not if step 2 failed for the
+  graphics offset. `sudo nvidia-smi -rgc` is then the last resort. It releases the lock with
+  the offset possibly still raised.
+- `reset --experimental` is stricter about an unreadable curve. It keeps the lock if NVML's
+  offset cannot be read either, or if step 2 failed for the graphics offset. Plain `reset`
+  follows the rules above and can release it. If the driver has no curve interface, both do
+  the same.
+- If the curve cannot be read at the end, plain `reset` warns. `reset --experimental` reports
+  `curve state unknown` and exits 1.
+- XBAR and SYS never keep the lock. `reset --experimental` releases it even if their reset
+  failed, and plain `reset` does not touch them, so raised offsets stay without a lock.
+
+All of these commands stay silent if the driver has no such interface for the GPU.
 
 ### Boot services
 
@@ -271,7 +297,7 @@ After `partial`, `not_flat` or `uncertain`, check `nvoc curve` and run
 disable any boot service that applies settings.
 
 Recovery needs a build that has `nvoc curve`. The reset of an older nvoc has no
-step that clears or checks point edits, and it releases the clock lock first. Keep the newer
+step that clears or checks point edits, and nvoc 0.4.0 and older release the clock lock first. Keep the newer
 build until `nvoc curve` shows no point edits.
 
 After a write, nvoc reads the reported clocks up to five times within about a second.

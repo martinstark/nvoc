@@ -9,6 +9,7 @@ use crate::{
         domain::kilo,
         outcome::{Event, Outcome, Report, Setting, Status},
     },
+    nvml::NvmlError,
     AppError, ErrorKind,
 };
 
@@ -26,7 +27,7 @@ pub enum State {
     /// Explained, except for low points up to this voltage in uV that store 0. Either the
     /// board holds them there or they were edited.
     LowZeros(u32),
-    /// All zero, but whether NVML still reports a graphics offset is not known.
+    /// The same offset in every point, but what NVML reports is not known.
     OffsetUnread,
     /// All zero, but NVML still reports a graphics offset that `-m` could bring back.
     Cleared,
@@ -56,7 +57,7 @@ impl Curve {
             Ok(reading) if reading.cleared_under(graphics_mhz) => State::Cleared,
             Ok(reading) if reading.explained_by(graphics_mhz) => {
                 match (reading.stored_khz(), graphics_mhz) {
-                    ((0, 0), None) => State::OffsetUnread,
+                    ((highest, lowest), None) if highest == lowest => State::OffsetUnread,
                     _ => reading
                         .zero_up_to_uv()
                         .map_or(State::Explained, State::LowZeros),
@@ -74,7 +75,11 @@ impl Curve {
     }
 
     pub fn of<D: Gpu>(device: D, always: bool) -> Self {
-        let graphics = || device.gpu_offset().ok();
+        // Without the interface NVML has no offset that could be raised.
+        let graphics = || match device.gpu_offset() {
+            Err(NvmlError::NotSupported) => Some(0),
+            offset => offset.ok(),
+        };
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         return Self::new(device.curve(), always, graphics);
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -97,7 +102,7 @@ impl Curve {
         read(params.clocks.is_some() && params.graphics_offset.is_some())
     }
 
-    pub fn graphics_khz(&self) -> Option<i64> {
+    fn graphics_khz(&self) -> Option<i64> {
         self.graphics_mhz.map(|mhz| i64::from(mhz) * 1000)
     }
 
@@ -201,18 +206,25 @@ fn left_over(curve: &Curve) -> Option<String> {
 }
 
 /// Why a reset cannot release the GPU clock lock, after it tried to clear both offsets.
-/// `offset_failed` is about the core offset. The plain reset is the way out if nothing can be
-/// read, so only `experimental` keeps the lock then.
+/// `offset_failed` is about the core offset. The plain reset is the way out if the curve cannot
+/// be read, so only `experimental` keeps the lock because of that.
 pub fn lock_needed(curve: &Curve, offset_failed: bool, experimental: bool) -> Option<String> {
     let reason = match (curve.active_khz(), &curve.state) {
         (Some(khz), _) if khz > 0 => match curve.stored_khz {
             Some(_) => format!("a curve point still stores {:+}MHz", kilo(khz)),
             None => format!("the graphics offset is still {:+}MHz", kilo(khz)),
         },
+        // NVML's offset says little about the points if it could not be written to them.
+        (Some(_), State::Unknown(error, _)) if experimental && offset_failed => format!(
+            "the graphics offset was not cleared, and {}. \
+             Plain `sudo nvoc reset` goes by the offset NVML reports and releases the lock",
+            unchecked(error)
+        ),
         (Some(_), _) => return None,
-        (None, _) if offset_failed => {
-            "the graphics offset was not cleared and could not be read".into()
-        }
+        (None, _) if offset_failed => "the graphics offset was not cleared and could not be read. \
+             As a last resort, `sudo nvidia-smi -rgc` releases the lock with the offset possibly \
+             still raised"
+            .into(),
         (None, State::Unknown(error, _)) if experimental => format!(
             "{}, and neither could the graphics offset. \
              While they cannot be read, plain `sudo nvoc reset` releases the lock",
@@ -221,6 +233,19 @@ pub fn lock_needed(curve: &Curve, offset_failed: bool, experimental: bool) -> Op
         _ => return None,
     };
     Some(format!("not released, {reason}"))
+}
+
+/// Why a reset leaves the memory offset alone after the core offset could not be cleared:
+/// setting it would raise points to the core offset that NVML still has.
+pub fn memory_keeps_points(curve: &Curve) -> Option<String> {
+    let (_, lowest) = curve.stored_khz?;
+    if curve.state == State::Explained {
+        return None;
+    }
+    let raises = |khz| khz > i64::from(lowest);
+    curve.graphics_khz().is_none_or(raises).then(|| {
+        "not reset, it could put a graphics offset that was not cleared back in every point".into()
+    })
 }
 
 /// The last step of a reset. False if point offsets remain, or if `reset --experimental`
@@ -235,11 +260,9 @@ pub fn after_reset(curve: &Curve, experimental: bool, report: Report<'_>) -> boo
             return true;
         }
         (_, Some(left)) => {
-            let next = if experimental {
-                "check `nvoc curve`, and reboot if they persist"
-            } else {
-                "run `sudo nvoc reset --experimental`"
-            };
+            // The experimental reset has no curve step for a table that `-o` explains.
+            let next = "run `sudo nvoc curve --experimental --reset`, then `sudo nvoc reset`, \
+                and reboot if they persist";
             (format!("{left}, {next}"), ErrorKind::Other)
         }
         _ => return true,

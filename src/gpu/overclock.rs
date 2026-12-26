@@ -36,7 +36,7 @@ pub fn apply<D: Gpu>(
     report: Report<'_>,
 ) -> Result<(), AppError> {
     let curve = Curve::for_apply(params, |always| Curve::of(device, always));
-    let settings = ordered(params, curve.graphics_khz());
+    let settings = ordered(params, curve.active_khz());
     match guard::check(params, &curve) {
         Ok(warning) => warning.into_iter().for_each(|w| report(Event::Warning(w))),
         Err(refusal) => {

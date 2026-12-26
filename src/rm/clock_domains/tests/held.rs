@@ -225,8 +225,7 @@ fn preview_subprocess() {
                         command: 0x2080_902c,
                         status: 0x56,
                     };
-                    let graphics = || device.tuning().ok().map(|([graphics, _], _)| graphics);
-                    crate::gpu::guard::Curve::new(Err(unsupported), always, graphics)
+                    crate::gpu::experimental::curve_with(device, always, |_| Err(unsupported))
                 };
                 crate::gpu::experimental::preview_with(owner, spec, params, json, emit, curve, plan)
             });

@@ -130,9 +130,14 @@ sudo nvoc -d "r:5060( Ti)?" -o 100
 
 A high core offset may only be stable with its clock lock. nvoc applies clocks,
 core offset, memory offset and power limit in that order, but if `-c` comes with
-an `-o` lower than the card's current offset, the core offset goes first. After a
-failure the rest is skipped. A reset clears the core offset before it unlocks the
-clocks, and tries every setting even if one fails.
+an `-o` lower than the card's current offset, the core offset goes first. The current
+offset is the highest one in the [curve](docs/rm-curve.md), or the one NVML reports if
+the curve cannot be read. After a failure the rest is skipped.
+
+A reset clears the core and memory offsets before it unlocks the GPU clocks. If it can
+still read a raised core offset, it leaves the GPU clocks locked and reports that as a
+failure. It tries the other settings even if one fails, except that the memory offset stays
+if setting it could bring back a core offset that was not cleared.
 
 With `--experimental`, an apply writes XBAR and SYS last. But with `-c`, each of
 their values that moves to the safe side, a lower frequency offset or a higher
@@ -268,7 +273,8 @@ sudo nvoc curve --experimental --reset
 ```
 
 > **Warning:** Curve edits use an undocumented NVIDIA interface. On one idle RTX 5090 with
-> driver 620.85.02, the recipe below, `curve --reset` and both resets worked as described.
+> driver 620.85.02, the curve edit in the recipe below, `curve --reset` and both resets worked
+> as described. What nvoc does after a failed step ran on a simulated GPU only.
 > **Load, suspend, reboot and other GPUs were not tested**, see
 > [what was tested](docs/rm-curve.md#what-was-tested).
 > Use `--dry-run` first, and disable any boot service that applies settings.

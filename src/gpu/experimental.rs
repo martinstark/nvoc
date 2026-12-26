@@ -15,7 +15,10 @@ use super::{
 use crate::{
     cli::{Devices, OverclockParams},
     nvml::NvmlDevice,
-    rm::{self, preview::Preview, GroupError, Installed, LockedGpu, Request, Selected, Written},
+    rm::{
+        self, preview::Preview, GroupError, Installed, LockedGpu, Reading, Request, RmError,
+        Selected, Written,
+    },
     AppError, ErrorKind,
 };
 
@@ -171,8 +174,17 @@ pub(crate) fn preview(
 }
 
 fn curve_of(device: Selected<'_>, always: bool) -> Curve {
+    curve_with(device, always, rm::read_curve)
+}
+
+/// `read` opens the GPU, so tests bring their own.
+pub(crate) fn curve_with<'a>(
+    device: Selected<'a>,
+    always: bool,
+    read: impl FnOnce(Selected<'a>) -> Result<Reading, RmError>,
+) -> Curve {
     let graphics = || device.tuning().ok().map(|([graphics, _], _)| graphics);
-    Curve::new(rm::read_curve(device), always, graphics)
+    Curve::new(read(device), always, graphics)
 }
 
 /// Nothing is tried if `-o` or `-m` is refused. `safer` is only for the order of the results.
@@ -210,7 +222,7 @@ pub(crate) fn preview_with(
             return Err(power_failed(params, sink, e.clone()));
         }
         let curve = Curve::for_apply(params, |always| curve(device, always));
-        let settings = ordered(params, curve.graphics_khz());
+        let settings = ordered(params, curve.active_khz());
         match guard::check(params, &curve) {
             Ok(warning) => sink.warn(warning),
             Err(refusal) => {
@@ -459,7 +471,7 @@ pub(crate) fn apply_one(
         Err(e) => return Err(power_failed(params, sink, e)),
     };
     let curve = Curve::for_apply(params, |always| card.curve(always));
-    let settings = ordered(params, curve.graphics_khz());
+    let settings = ordered(params, curve.active_khz());
     match guard::check(params, &curve) {
         Ok(warning) => sink.warn(warning),
         Err(refusal) => {

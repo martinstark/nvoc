@@ -3,7 +3,9 @@
 //! everything they call. XBAR and the write that clears the points are simulated.
 use super::*;
 use crate::gpu::{
-    experimental::{apply_one, preview_with, reset_each, reset_one, Card, RunOrdinary, Sink},
+    experimental::{
+        apply_one, curve_with, preview_with, reset_each, reset_one, Card, RunOrdinary, Sink,
+    },
     guard::Curve,
     outcome::{Domain, Setting},
 };
@@ -34,7 +36,7 @@ struct Sim {
     history: RefCell<Vec<(String, State)>>,
     /// The RM status of a curve that cannot be read.
     curve_status: Option<u32>,
-    nvml_readable: bool,
+    nvml_error: Option<NvmlError>,
     fail: Option<(&'static str, Failure)>,
     run: rm::Temp,
 }
@@ -50,7 +52,7 @@ impl Sim {
             }),
             history: RefCell::default(),
             curve_status: None,
-            nvml_readable: true,
+            nvml_error: None,
             fail: None,
             run: rm::Temp::default(),
         };
@@ -167,7 +169,7 @@ impl Gpu for &Sim {
     }
     fn gpu_offset(self) -> NvmlResult<i32> {
         let mhz = self.state.borrow().nvml;
-        self.nvml_readable.then_some(mhz).ok_or(NvmlError::Timeout)
+        self.nvml_error.clone().map_or(Ok(mhz), Err)
     }
     fn curve(self) -> Result<Reading, RmError> {
         if let Some(status) = self.curve_status {
@@ -488,17 +490,20 @@ fn a_kept_lock_is_a_failed_setting_and_keeps_its_record() {
     let (min, max) = LOCK;
     let locked = Some(ClockLock::Locked { min, max });
     for args in ["reset", "reset --experimental"] {
-        let mut sim = Sim::new(&EDITED, 856);
+        let mut sim = Sim::new(&[856; 4], 856);
         sim.fail = Some(("offset", Failure::Refused));
         let (gpu, ok) = sim.json(args);
         assert!(!ok);
         let kept = "not released, a curve point still stores +856MHz";
+        let end = [
+            ("gpu_offset", "failed", "invalid argument"),
+            ("mem_offset", "applied", ""),
+            ("gpu_clocks", "failed", kept),
+            ("mem_clocks", "applied", ""),
+            ("power_limit", "applied", ""),
+        ];
         let rows = rows(&gpu);
-        let lock = rows.iter().find(|r| r.0 == "gpu_clocks").unwrap();
-        assert_eq!((lock.1, lock.2), ("failed", kept));
-        let others = rows.iter().filter(|r| r.1 == "failed").count();
-        assert_eq!(others, 2, "the core offset and the lock: {rows:?}");
-        assert_eq!(rows.last().unwrap().0, "power_limit");
+        assert_eq!(rows[rows.len() - 5..], end);
         let left = "curve point offsets remain, from +856MHz to +856MHz, ";
         assert!(gpu["error"].as_str().unwrap().starts_with(left));
         assert_eq!(gpu["error_kind"], "other");
@@ -533,4 +538,346 @@ fn an_unknown_curve_is_an_error_of_the_experimental_reset() {
         assert!(ok);
         assert!(gpu.get("error").is_none() && gpu.get("warnings").is_none());
     }
+}
+
+#[test]
+fn a_reset_does_not_bring_back_an_offset_it_could_not_clear() {
+    // The experimental reset clears the points first, so the lock can go.
+    for (points, args, stored, lock) in [
+        (EDITED, "reset", EDITED, Some(LOCK)),
+        (EDITED, "reset --experimental", [0; 4], None),
+        ([0; 4], "reset", [0; 4], None),
+        ([0; 4], "reset --experimental", [0; 4], None),
+    ] {
+        for nvml_error in [None, Some(NvmlError::Timeout)] {
+            let mut sim = Sim::new(&points, 856);
+            sim.nvml_error = nvml_error;
+            sim.fail = Some(("offset", Failure::Refused));
+            let (gpu, ok) = sim.json(args);
+            assert!(!ok);
+            let rows = rows(&gpu);
+            let memory = rows.iter().find(|r| r.0 == "mem_offset").unwrap();
+            assert_eq!(memory.1, "failed");
+            assert!(memory.2.starts_with("not reset, it could put "));
+            let state = sim.state.borrow();
+            assert_eq!((&state.points[..], state.lock), (&stored[..], lock));
+        }
+    }
+    // Lower than what the points store.
+    let mut sim = Sim::new(&[0; 4], -100);
+    sim.fail = Some(("offset", Failure::Refused));
+    let (gpu, _) = sim.json("reset");
+    assert_eq!(rows(&gpu)[1].1, "applied");
+}
+
+/// The `(status, error)` of a setting.
+fn row<'a>(gpu: &'a Value, setting: &str) -> (&'a str, &'a str) {
+    let rows = rows(gpu);
+    let found = rows.iter().find(|r| r.0 == setting).unwrap();
+    (found.1, found.2)
+}
+
+/// A core offset that can never be cleared, in every point.
+#[test]
+fn a_stuck_offset_has_a_way_out() {
+    for args in ["reset", "reset --experimental"] {
+        let mut sim = Sim::new(&[856; 4], 856);
+        sim.fail = Some(("offset", Failure::Refused));
+        let (gpu, _) = sim.json(args);
+        assert_eq!(sim.state.borrow().lock, Some(LOCK));
+        let next = "run `sudo nvoc curve --experimental --reset`, then `sudo nvoc reset`, ";
+        let error = gpu["error"].as_str().unwrap();
+        assert!(error.contains(next), "{error}");
+        // What the first of these does.
+        sim.state.borrow_mut().points.fill(0);
+        let (gpu, _) = sim.json("reset");
+        assert_eq!(row(&gpu, "gpu_clocks"), ("applied", ""));
+        assert!(gpu.get("error").is_none());
+        let state = sim.state.borrow();
+        assert_eq!((&state.points[..], state.lock), (&[0; 4][..], None));
+    }
+}
+
+#[test]
+fn an_offset_that_nvml_does_not_support_is_not_raised() {
+    for args in ["reset", "reset --experimental"] {
+        for (error, released) in [(NvmlError::NotSupported, true), (NvmlError::Timeout, false)] {
+            let mut sim = Sim::new(&[0; 4], 0);
+            sim.curve_status = UNSUPPORTED;
+            sim.nvml_error = Some(error);
+            sim.fail = Some(("offset", Failure::Refused));
+            let (gpu, ok) = sim.json(args);
+            assert!(!ok);
+            assert_eq!(sim.state.borrow().lock.is_none(), released);
+            let lock = row(&gpu, "gpu_clocks");
+            let last_resort = "`sudo nvidia-smi -rgc` releases the lock with the offset possibly";
+            assert_eq!(lock.1.contains(last_resort), !released, "{lock:?}");
+        }
+    }
+}
+
+#[test]
+fn an_unread_nvml_offset_makes_every_uniform_table_uncertain() {
+    for points in [[0; 4], [856; 4], [-5; 4]] {
+        for (args, warned) in [("-m 5", true), ("-o 5 -m 5", false), ("-o 5", false)] {
+            let mut sim = Sim::new(&points, 900);
+            sim.nvml_error = Some(NvmlError::Timeout);
+            let (gpu, ok) = sim.json(args);
+            assert!(ok);
+            assert_eq!(gpu.get("warnings").is_some(), warned, "{points:?} {args}");
+        }
+        for args in ["reset", "reset --experimental"] {
+            let mut sim = Sim::new(&points, 900);
+            sim.nvml_error = Some(NvmlError::Timeout);
+            sim.fail = Some(("offset", Failure::Refused));
+            let (gpu, _) = sim.json(args);
+            assert_eq!(row(&gpu, "mem_offset").0, "failed");
+            assert_eq!(sim.state.borrow().points, points);
+        }
+    }
+}
+
+#[test]
+fn an_experimental_reset_does_not_trust_nvml_after_a_failed_core_step() {
+    for (status, args, fail, kept) in [
+        (UNREADABLE, "reset --experimental", true, true),
+        (UNREADABLE, "reset --experimental", false, false),
+        (UNREADABLE, "reset", true, false),
+        (UNSUPPORTED, "reset --experimental", true, false),
+        (UNSUPPORTED, "reset", true, false),
+    ] {
+        let mut sim = Sim::new(&[0; 4], 0);
+        sim.curve_status = status;
+        sim.fail = fail.then_some(("offset", Failure::Refused));
+        let (gpu, _) = sim.json(args);
+        let lock = row(&gpu, "gpu_clocks");
+        assert_eq!(sim.state.borrow().lock.is_some(), kept, "{status:?} {args}");
+        assert_eq!(
+            lock.1.contains("Plain `sudo nvoc reset` "),
+            kept,
+            "{lock:?}"
+        );
+    }
+}
+
+/// Points count from 1 kHz up. The 15 MHz tolerance is only for telling edits apart.
+#[test]
+fn a_small_positive_offset_keeps_the_lock() {
+    for args in ["reset", "reset --experimental"] {
+        let mut sim = Sim::new(&[5; 4], 5);
+        sim.fail = Some(("offset", Failure::Refused));
+        let (gpu, _) = sim.json(args);
+        let kept = "not released, a curve point still stores +5MHz";
+        assert_eq!(row(&gpu, "gpu_clocks"), ("failed", kept));
+        sim.curve_status = UNSUPPORTED;
+        let (gpu, _) = sim.json(args);
+        let kept = "not released, the graphics offset is still +5MHz";
+        assert_eq!(row(&gpu, "gpu_clocks"), ("failed", kept));
+    }
+}
+
+/// The curve of the experimental commands. The mock has a graphics offset of 856, and no
+/// valid power limits in scenario 18, which also hides it.
+#[test]
+fn the_experimental_curve_asks_nvml() {
+    use crate::gpu::guard::State;
+    for (scenario, points, state) in [
+        (0, [0; 4], State::Cleared),
+        (0, [856; 4], State::Explained),
+        (0, [500; 4], State::Edited),
+        (18, [500; 4], State::OffsetUnread),
+    ] {
+        Installed::with_fixture(scenario, |owner| {
+            let device = owner.by_index(0).unwrap();
+            let sim = Sim::new(&points, 0);
+            let curve = curve_with(device, false, |_| (&sim).curve());
+            assert_eq!(curve.state, state);
+            let status = RmError::ControlFailed {
+                command: 0x2080_902c,
+                status: 0x1f,
+            };
+            let curve = curve_with(device, true, |_| Err(status));
+            assert_eq!(curve.active_khz(), (scenario == 0).then_some(856_000));
+        });
+    }
+}
+
+#[test]
+fn two_errors_of_a_gpu_are_joined() {
+    let gpu = |ended: AppError| {
+        let mut events = Events::default();
+        let left = AppError::msg("curve", "offsets remain".into()).or_kind(ErrorKind::Driver);
+        events.add(outcome::Event::Error(left));
+        events.into_gpu(0, None, Err(ended)).error.unwrap()
+    };
+    let both = gpu(AppError::msg("experimental", "RM close failed".into()));
+    assert_eq!(both.text(), "RM close failed, offsets remain");
+    assert!(both.kind == ErrorKind::Driver && !both.printed);
+    let one = gpu(AppError::printed("reset"));
+    assert_eq!(one.text(), "offsets remain");
+}
+
+const STEPS: [&str; 8] = [
+    "xbar",
+    "curve",
+    "offset",
+    "memory",
+    "lock",
+    "unlock",
+    "unlock mem",
+    "power",
+];
+
+/// Every failure of one step, and none.
+fn failures() -> impl Iterator<Item = Option<(&'static str, Failure)>> {
+    let each = |step| [Failure::Refused, Failure::Applied].map(|kind| Some((step, kind)));
+    STEPS.into_iter().flat_map(each).chain([None])
+}
+
+const READABLE: Option<u32> = None;
+const UNREADABLE: Option<u32> = Some(0x1f);
+const UNSUPPORTED: Option<u32> = Some(0x56);
+
+#[test]
+fn an_apply_never_has_an_offset_without_its_clock_lock() {
+    const NEW: (u32, u32) = (200, 3000);
+    let mut runs = 0;
+    // The points, NVML's offset, and whether NVML alone gives the right order.
+    for (points, nvml, nvml_is_enough) in [
+        ([856; 4], 856, true),
+        ([0; 4], 0, true),
+        ([0, 0, 856, 856], 856, true),
+        (EDITED, 856, true),
+        (EDITED, 0, false),
+        ([0; 4], 856, false),
+        ([-5, -5, -5, -300], 856, false),
+    ] {
+        for status in [READABLE, UNSUPPORTED, UNREADABLE] {
+            if status != READABLE && !nvml_is_enough {
+                continue; // The order can be wrong then, see docs/rm-curve.md.
+            }
+            for offset in [None, Some(-50), Some(0), Some(500), Some(900)] {
+                for (clocks, memory, xbar) in (0..12).map(|i| (i & 1 == 1, i & 2 == 2, i / 4)) {
+                    let mut args = String::from("-p 100");
+                    if clocks {
+                        args += " -c 200,3000";
+                    }
+                    if let Some(offset) = offset {
+                        args += &format!(" -o {offset}");
+                    }
+                    if memory {
+                        args += " -m 5";
+                    }
+                    // XBAR has 100.
+                    let new_xbar = [100, 0, 200][xbar];
+                    if xbar != 0 {
+                        args += &format!(" --experimental -x {new_xbar}");
+                    }
+                    for fail in failures() {
+                        let mut sim = Sim::new(&points, nvml);
+                        sim.curve_status = status;
+                        sim.fail = fail;
+                        sim.run(&args);
+                        runs += 1;
+                        let old = points.into_iter().max().unwrap();
+                        let new = offset.unwrap_or(old);
+                        // Without -c, the lock that is there is the one for the new offsets.
+                        let (kept, kept_xbar) = if clocks {
+                            (old, 100)
+                        } else {
+                            (old.max(new), new_xbar.max(100))
+                        };
+                        for (step, state) in sim.history.borrow().iter() {
+                            let now = state.points.iter().copied().max().unwrap();
+                            let (highest, highest_xbar) = match state.lock {
+                                Some(LOCK) => (kept, kept_xbar),
+                                Some(NEW) => (new, new_xbar),
+                                _ => panic!("{args} released the lock"),
+                            };
+                            assert!(
+                                now <= highest && state.xbar <= highest_xbar,
+                                "{points:?} {nvml} {status:?} {args} {fail:?}: {step} {state:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(runs, 15 * 5 * 12 * 17);
+}
+
+#[test]
+fn a_reset_never_has_a_raised_offset_without_a_clock_lock() {
+    let mut kept = 0;
+    // XBAR is not checked: its failed reset does not keep the lock.
+    for (points, nvml, lock) in [
+        ([856; 4], 856, Some(LOCK)),
+        ([0; 4], 0, Some(LOCK)),
+        ([0, 0, 856, 856], 856, Some(LOCK)),
+        (EDITED, 856, Some(LOCK)),
+        (EDITED, 0, Some(LOCK)),
+        ([0; 4], 856, Some(LOCK)),
+        ([-5, -5, -5, -300], 856, Some(LOCK)),
+        ([0; 4], -100, Some(LOCK)),
+        ([0; 4], 856, None),
+        ([-5, -5, -5, -300], 856, None),
+    ] {
+        for status in [READABLE, UNSUPPORTED, UNREADABLE] {
+            if lock.is_none() && status != READABLE {
+                continue; // The memory offset can then bring NVML's offset back.
+            }
+            for nvml_error in [None, Some(NvmlError::Timeout)] {
+                for (args, fail) in ["reset", "reset --experimental"]
+                    .into_iter()
+                    .flat_map(|args| failures().map(move |fail| (args, fail)))
+                {
+                    let mut sim = Sim::new(&points, nvml);
+                    sim.state.borrow_mut().lock = lock;
+                    sim.curve_status = status;
+                    sim.nvml_error = nvml_error.clone();
+                    sim.fail = fail;
+                    let (_, ok) = sim.run(args);
+                    let context =
+                        format!("{points:?} {nvml} {status:?} {nvml_error:?} {args} {fail:?}");
+                    let steps = sim.calls();
+                    let at = |step: &str| steps.iter().position(|s| s == step);
+                    let mut order: Vec<_> = steps.iter().map(String::as_str).collect();
+                    order.retain(|step| *step != "xbar" && *step != "curve");
+                    let mut expected = vec!["offset", "memory", "unlock", "unlock mem", "power"];
+                    expected.retain(|step| at(step).is_some());
+                    assert_eq!(order, expected, "{context}");
+                    for step in ["offset", "unlock mem", "power"] {
+                        assert!(at(step).is_some(), "{context}: no {step}");
+                    }
+
+                    let mut before = points.to_vec();
+                    for (step, state) in sim.history.borrow().iter() {
+                        let highest = state.points.iter().max().unwrap();
+                        assert!(
+                            state.lock.is_some() || *highest <= 0,
+                            "{context}: {step} {state:?}"
+                        );
+                        // With a readable curve, nothing goes above 0 that was not there.
+                        if status == READABLE {
+                            let raised = state.points.iter().zip(&before);
+                            let raised = raised.filter(|(now, old)| *now > *old && **now > 0);
+                            assert_eq!(raised.count(), 0, "{context}: {step} {state:?}");
+                        }
+                        before.clone_from(&state.points);
+                    }
+                    let state = sim.state.borrow();
+                    if at("unlock").is_none() {
+                        kept += 1;
+                        let (min, max) = LOCK;
+                        assert_eq!(sim.record(), Some(ClockLock::Locked { min, max }));
+                        assert!(!ok, "{context}");
+                    } else if fail.is_none() {
+                        assert_eq!((state.lock, &state.points[..]), (None, &[0; 4][..]));
+                    }
+                }
+            }
+        }
+    }
+    assert!(kept > 0);
 }

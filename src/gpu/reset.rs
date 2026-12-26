@@ -17,33 +17,27 @@ pub fn reset_gpu_settings<D: Gpu>(
     experimental: bool,
     report: Report<'_>,
 ) -> Result<(), AppError> {
-    let checked = match Curve::of(device, false).state {
-        State::Edited | State::Cleared => true,
-        State::Unknown(..) => experimental,
-        _ => false,
-    };
     let offset = Setting::GpuOffset(clocks::DEFAULT_GRAPHICS_OFFSET);
-    let memory = Setting::MemOffset(clocks::DEFAULT_MEMORY_OFFSET);
-    let power = Setting::DefaultPowerLimit { watts: None };
-    // The offset goes first, because it may only be stable with the clock lock.
-    let mut order = [
-        offset,
-        Setting::UnlockGpuClocks,
-        Setting::UnlockMemClocks,
-        memory,
-        power,
-    ];
-    // Setting the memory offset puts the core offset back in every curve point.
-    if checked {
-        order[1..4].rotate_right(1);
-    }
     let mut ok = true;
     let mut offset_failed = false;
-    for setting in order {
-        let kept = if checked && !dry_run && setting == Setting::UnlockGpuClocks {
-            guard::lock_needed(&Curve::of(device, true), offset_failed, experimental)
-        } else {
-            None
+    for setting in [
+        // Both offsets go first, because they may only be stable with the clock lock. Setting
+        // the memory offset also puts the core offset back in every curve point.
+        offset,
+        Setting::MemOffset(clocks::DEFAULT_MEMORY_OFFSET),
+        Setting::UnlockGpuClocks,
+        Setting::UnlockMemClocks,
+        Setting::DefaultPowerLimit { watts: None },
+    ] {
+        let kept = match setting {
+            _ if dry_run => None,
+            Setting::MemOffset(_) if offset_failed => {
+                guard::memory_keeps_points(&Curve::of(device, false))
+            }
+            Setting::UnlockGpuClocks => {
+                guard::lock_needed(&Curve::of(device, true), offset_failed, experimental)
+            }
+            _ => None,
         };
         let outcome = match kept {
             Some(reason) => Outcome {

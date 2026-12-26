@@ -91,7 +91,13 @@ fn tables_and_errors_become_states() {
         ),
         (table(&[0, 1]), Some(856), Edited, Some(1)),
         (table(&[856, 856]), Some(856), Explained, Some(856)),
-        (table(&[856, 856]), None, Explained, Some(856)),
+        (table(&[856, 856]), None, OffsetUnread, Some(856)),
+        (
+            clocked(&[(300, 856), (600, 856)]),
+            None,
+            OffsetUnread,
+            Some(856),
+        ),
         (table(&[856, 856]), Some(0), Edited, Some(856)),
         (table(&[856, -1000]), Some(856), Edited, Some(856)),
         (table(&[856, -1000]), None, Edited, Some(856)),
@@ -206,11 +212,13 @@ fn only_a_positive_or_unknown_offset_needs_the_lock() {
             }
         }
         for status in [0x56, 0x1f] {
-            assert_eq!(needed(failed(status), Some(0), offset_failed), [None, None]);
-            assert_eq!(
-                needed(failed(status), Some(-5), offset_failed),
-                [None, None]
-            );
+            for graphics in [0, -5] {
+                let [plain, experimental] = needed(failed(status), Some(graphics), offset_failed);
+                assert_eq!(plain, None);
+                // Then NVML says nothing about the points.
+                let kept = status == 0x1f && offset_failed;
+                assert_eq!(experimental.is_some(), kept, "{experimental:?}");
+            }
             let reason = "not released, the graphics offset is still +856MHz";
             assert_eq!(
                 needed(failed(status), Some(856), offset_failed),
@@ -218,7 +226,9 @@ fn only_a_positive_or_unknown_offset_needs_the_lock() {
             );
         }
     }
-    let reason = "not released, the graphics offset was not cleared and could not be read";
+    let reason = "not released, the graphics offset was not cleared and could not be read. \
+        As a last resort, `sudo nvidia-smi -rgc` releases the lock with the offset possibly \
+        still raised";
     assert_eq!(needed(failed(0x56), None, false), [None, None]);
     assert_eq!(needed(failed(0x56), None, true), both(reason));
     assert_eq!(needed(failed(0x1f), None, true), both(reason));
