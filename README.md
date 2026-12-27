@@ -270,7 +270,7 @@ nvoc list --json
 
 ```
 $ nvoc capabilities
-version: 0.4.0
+version: 0.5.0
 features: apply.json, experimental.json, experimental.offsets, info.experimental_ranges, info.gpu_clock_lock, info.msvdd_ranges, info.offset_ranges, reset.json
 ```
 
