@@ -1,15 +1,24 @@
 //! Clock queries use the verified NVML owner. Legacy operations keep their own handles.
 use super::{
     control::Gpu,
+    curve,
     domain::{mw_to_w, w_to_mw, PowerInfo},
-    outcome::{apply_text, reset_text, Domain, GpuResult, Line, Outcome, Report, Setting, Status},
-    overclock::ordered,
+    guard::{self, Curve, Refusal},
+    outcome::{
+        apply_text, reset_text, Domain, Event, Events, GpuResult, Line, Outcome, Report, Setting,
+        Status,
+    },
+    overclock::{ordered, Plan},
+    reset::reset_with_curve,
     resolve_with,
 };
 use crate::{
     cli::{Devices, OverclockParams},
     nvml::NvmlDevice,
-    rm::{self, preview::Preview, GroupError, Installed, LockedGpu, Request, Selected, Written},
+    rm::{
+        self, preview::Preview, GroupError, Installed, LockedGpu, Reading, Request, RmError,
+        Selected, Written,
+    },
     AppError, ErrorKind,
 };
 
@@ -63,7 +72,7 @@ fn split(params: &OverclockParams, safer: Option<Request>) -> (Vec<Setting>, Vec
 /// Text is emitted as it happens. JSON only keeps the outcomes.
 pub(crate) enum Sink<'a> {
     Text(&'a dyn Fn(Line)),
-    Json(&'a mut Vec<Outcome>),
+    Json(&'a mut Events),
 }
 
 impl Sink<'_> {
@@ -73,35 +82,41 @@ impl Sink<'_> {
         }
     }
 
-    fn report(&mut self, outcome: Outcome, text: fn(&Outcome) -> Vec<Line>) {
+    fn report(&mut self, event: Event, text: fn(&Outcome) -> Vec<Line>) {
         match self {
-            Self::Text(emit) => text(&outcome).into_iter().for_each(emit),
-            Self::Json(results) => results.push(outcome),
+            Self::Text(emit) => event.lines(text).into_iter().for_each(emit),
+            Self::Json(events) => events.add(event),
+        }
+    }
+
+    fn warn(&mut self, warnings: impl IntoIterator<Item = String>) {
+        for warning in warnings {
+            self.report(Event::Warning(warning), apply_text);
         }
     }
 
     /// Text shows the error or the plan instead.
     fn group(&mut self, settings: Vec<Setting>, status: Status) {
-        if let Self::Json(results) = self {
-            results.extend(outcomes(settings, status));
+        if let Self::Json(events) = self {
+            events.outcomes.extend(outcomes(settings, status));
         }
     }
 
     /// A reset only knows the status of the group at the end, but starts with it.
     fn group_first(&mut self, settings: Vec<Setting>, status: Status) {
-        if let Self::Json(results) = self {
-            results.splice(0..0, outcomes(settings, status));
+        if let Self::Json(events) = self {
+            events.outcomes.splice(0..0, outcomes(settings, status));
         }
     }
 
     fn applied(&mut self, settings: Vec<Setting>) {
-        outcomes(settings, Status::Applied).for_each(|o| self.report(o, apply_text));
+        outcomes(settings, Status::Applied).for_each(|o| self.report(o.into(), apply_text));
     }
 
     /// The first `count` results turned out to be wrong.
     fn amend(&mut self, count: usize, status: Status) {
-        if let Self::Json(results) = self {
-            for result in &mut results[..count] {
+        if let Self::Json(events) = self {
+            for result in &mut events.outcomes[..count] {
                 result.status = status.clone();
             }
         }
@@ -153,8 +168,41 @@ pub(crate) fn preview(
         params,
         json,
         &Line::print,
+        curve_of,
         rm::preview::offsets,
     )
+}
+
+fn curve_of(device: Selected<'_>, always: bool) -> Curve {
+    curve_with(device, always, rm::read_curve)
+}
+
+/// `read` opens the GPU, so tests bring their own.
+pub(crate) fn curve_with<'a>(
+    device: Selected<'a>,
+    always: bool,
+    read: impl FnOnce(Selected<'a>) -> Result<Reading, RmError>,
+) -> Curve {
+    let graphics = || device.tuning().ok().map(|([graphics, _], _)| graphics);
+    Curve::new(read(device), always, graphics)
+}
+
+/// Nothing is tried if `-m` is refused. `safer` is only for the order of the results.
+fn refused(
+    params: &OverclockParams,
+    sink: &mut Sink<'_>,
+    refusal: Refusal,
+    settings: Vec<Setting>,
+    safer: impl FnOnce() -> Option<Request>,
+) -> AppError {
+    if let Sink::Json(events) = &mut *sink {
+        let safer = params.clocks.and_then(|_| safer());
+        let (first, last) = split(params, safer);
+        let all = [first, settings, last].concat();
+        let outcomes = all.into_iter().map(|setting| refusal.outcome(setting));
+        events.outcomes.extend(outcomes);
+    }
+    sink.in_outcome(error(refusal.text))
 }
 
 pub(crate) fn preview_with(
@@ -163,6 +211,7 @@ pub(crate) fn preview_with(
     params: &OverclockParams,
     json: Option<&mut Vec<GpuResult>>,
     emit: &dyn Fn(Line),
+    curve: impl Fn(Selected<'_>, bool) -> Curve,
     plan: impl Fn(Selected<'_>, Request) -> Result<Preview, GroupError>,
 ) -> Result<(), AppError> {
     each(owner, spec, json, emit, |device, sink| {
@@ -172,14 +221,26 @@ pub(crate) fn preview_with(
         if let (Sink::Json(_), Err(e)) = (&*sink, &power) {
             return Err(power_failed(params, sink, e.clone()));
         }
+        let curve = Curve::for_apply(params, |always| curve(device, always));
+        let ordinary = Plan::new(params, &curve);
+        let warnings = ordinary.preview_warnings();
+        let settings = ordinary.settings;
+        match guard::check(params, &curve) {
+            Ok(warning) => sink.warn(warning),
+            Err(refusal) => {
+                let safer = || plan(device, request(params)).ok()?.safer;
+                return Err(refused(params, sink, refusal, settings, safer));
+            }
+        }
         let preview = match plan(device, request(params)) {
             Ok(preview) => preview,
             Err(e) => {
                 sink.group(group(params), group_status(&e));
-                sink.skip(ordered(params, || None));
+                sink.skip(settings);
                 return Err(sink.in_outcome(error(e.to_string())));
             }
         };
+        sink.warn(warnings);
         let safer = preview.safer.filter(|_| params.clocks.is_some());
         let (first, last) = split(params, safer);
         let show = |sink: &mut Sink<'_>, settings: Vec<Setting>| {
@@ -191,14 +252,13 @@ pub(crate) fn preview_with(
             sink.group(settings, Status::Preview);
         };
         show(sink, first);
-        let current_offset = || device.tuning().ok().map(|([graphics, _], _)| graphics);
-        for mut setting in ordered(params, current_offset) {
+        for mut setting in settings {
             if let Setting::PowerLimit { watts, .. } = &mut setting {
                 let Ok(target) = power else { continue };
                 *watts = target;
             }
             let status = Status::Preview;
-            sink.report(Outcome { setting, status }, apply_text);
+            sink.report(Outcome { setting, status }.into(), apply_text);
         }
         show(sink, last);
         sink.emit(Line::Out(preview.summary));
@@ -213,7 +273,35 @@ pub(crate) fn each(
     emit: &dyn Fn(Line),
     mut operation: impl FnMut(Selected<'_>, &mut Sink<'_>) -> Result<(), AppError>,
 ) -> Result<(), AppError> {
-    let as_json = json.is_some();
+    let text = json.is_none().then_some(emit);
+    visit(owner, spec, text, |index, device| {
+        if let Some(gpus) = &mut json {
+            let uuid = device.uuid().ok();
+            let mut events = Events::default();
+            let result = operation(device, &mut Sink::Json(&mut events));
+            let gpu = events.into_gpu(index, uuid, result);
+            let ok = gpu.error.is_none();
+            gpus.push(gpu);
+            return ok;
+        }
+        let name = device.name().unwrap_or_else(|_| "unknown".into());
+        emit(Line::Out(format!("gpu {index}: {name}")));
+        let result = operation(device, &mut Sink::Text(emit));
+        if let Err(e) = &result {
+            emit(Line::Err(format!("error[gpu {index}]: {}", e.text())));
+        }
+        result.is_ok()
+    })
+}
+
+/// Run `operation` on each GPU. It reports its own failure and returns false. A second error,
+/// from unloading NVML, goes to `text`, or becomes part of the result without it.
+pub(crate) fn visit(
+    owner: Installed,
+    spec: &Devices,
+    text: Option<&dyn Fn(Line)>,
+    mut operation: impl FnMut(u32, Selected<'_>) -> bool,
+) -> Result<(), AppError> {
     let result = (|| {
         let devices = resolve_with(
             spec,
@@ -228,25 +316,7 @@ pub(crate) fn each(
         }
         let mut failed = false;
         for (index, device) in devices {
-            if let Some(gpus) = &mut json {
-                let uuid = device.uuid().ok();
-                let mut results = Vec::new();
-                let error = operation(device, &mut Sink::Json(&mut results)).err();
-                failed |= error.is_some();
-                gpus.push(GpuResult {
-                    index,
-                    uuid,
-                    results,
-                    error,
-                });
-                continue;
-            }
-            let name = device.name().unwrap_or_else(|_| "unknown".into());
-            emit(Line::Out(format!("gpu {index}: {name}")));
-            if let Err(e) = operation(device, &mut Sink::Text(emit)) {
-                emit(Line::Err(format!("error[gpu {index}]: {}", e.text())));
-                failed = true;
-            }
+            failed |= !operation(index, device);
         }
         if failed {
             return Err(AppError::printed("aggregate"));
@@ -256,11 +326,13 @@ pub(crate) fn each(
     match (result, owner.close()) {
         (result, Ok(())) => result,
         (Ok(()), Err(cleanup)) => Err(error(cleanup)),
-        (Err(e), Err(cleanup)) if as_json => Err(with_cleanup(e, cleanup)),
-        (Err(e), Err(cleanup)) => {
-            emit(Line::Err(format!("error[experimental cleanup]: {cleanup}")));
-            Err(e)
-        }
+        (Err(e), Err(cleanup)) => match text {
+            None => Err(with_cleanup(e, cleanup)),
+            Some(emit) => {
+                emit(Line::Err(format!("error[experimental cleanup]: {cleanup}")));
+                Err(e)
+            }
+        },
     }
 }
 
@@ -278,7 +350,7 @@ pub(crate) fn apply(
     json: Option<&mut Vec<GpuResult>>,
 ) -> Result<(), AppError> {
     let owner = open()?;
-    let mixed = !ordered(params, || None).is_empty();
+    let mixed = !ordered(params, None).is_empty();
     let _legacy = mixed.then(super::init_with_cleanup).transpose()?;
     each(owner, spec, json, &Line::print, |device, sink| {
         let uuid = device
@@ -304,6 +376,8 @@ pub(crate) trait Card {
     /// In watts.
     fn target_power(&self, percent: u32) -> Result<u32, String>;
     fn open_ordinary(&self) -> crate::nvml::Result<Self::Ordinary>;
+    /// The arguments are those of `Curve::new`.
+    fn curve(&self, always: bool) -> Curve;
     /// Check that all of `request` can be written, and return the part that moves to the
     /// safe side.
     fn safer(&self, request: Request) -> Result<Option<Request>, GroupError>;
@@ -340,6 +414,10 @@ impl Card for Locked<'_> {
         Ok(device)
     }
 
+    fn curve(&self, always: bool) -> Curve {
+        curve_of(self.device, always)
+    }
+
     fn safer(&self, request: Request) -> Result<Option<Request>, GroupError> {
         rm::preview::offsets(self.device, request).map(|preview| preview.safer)
     }
@@ -361,7 +439,7 @@ impl Card for Locked<'_> {
 
 /// Nothing is tried without the power target.
 fn power_failed(params: &OverclockParams, sink: &mut Sink<'_>, e: String) -> AppError {
-    let (power, others) = ordered(params, || None)
+    let (power, others) = ordered(params, None)
         .into_iter()
         .partition(|s| matches!(s, Setting::PowerLimit { .. }));
     sink.group(power, Status::Failed(e.clone()));
@@ -390,18 +468,26 @@ pub(crate) fn apply_one(
         Applied,
     }
 
-    let settings = ordered(params, || None);
     let power = params.power_limit.map(|percent| card.target_power(percent));
     let power = match power.transpose() {
         Ok(watts) => watts.map(w_to_mw),
         Err(e) => return Err(power_failed(params, sink, e)),
     };
+    let curve = Curve::for_apply(params, |always| card.curve(always));
+    let plan = Plan::new(params, &curve);
+    match guard::check(params, &curve) {
+        Ok(warning) => sink.warn(warning),
+        Err(refusal) => {
+            let safer = || card.safer(request(params)).ok()?;
+            return Err(refused(params, sink, refusal, plan.settings, safer));
+        }
+    }
     let safer = match params.clocks.map(|_| card.safer(request(params))) {
         None => None,
         Some(Ok(safer)) => safer,
         Some(Err(e)) => {
             sink.group(group(params), group_status(&e));
-            sink.skip(settings);
+            sink.skip(plan.settings);
             return Err(sink.in_outcome(error(e.reason)));
         }
     };
@@ -412,7 +498,7 @@ pub(crate) fn apply_one(
         }
         if let Err(e) = card.set(safer, [None; 2], None, &mut |_, _| Ok(())) {
             sink.group(first, group_status(&e));
-            sink.skip(settings);
+            sink.skip(plan.settings);
             sink.skip(last);
             let error = error(format!("{e}, skipping the other settings"));
             return Err(if e.written == Written::Yes {
@@ -440,7 +526,7 @@ pub(crate) fn apply_one(
             if gets_safer && params.clocks.is_some() {
                 return Err(LESS_SAFE.into());
             }
-            if settings.is_empty() {
+            if plan.settings.is_empty() {
                 return Ok(());
             }
             let device = card.open_ordinary().map_err(|e| {
@@ -448,17 +534,21 @@ pub(crate) fn apply_one(
                 e.user_message().to_string()
             })?;
             ordinary = Ordinary::Failed;
-            super::overclock::apply(device, params, &mut |o| sink.report(o, apply_text)).map_err(
-                |e| match (first.is_empty(), last.is_empty()) {
+            let report = &mut |e| sink.report(e, apply_text);
+            plan.write(device, false, report).map_err(|e| {
+                match (first.is_empty(), last.is_empty()) {
                     (true, _) => format!("{e}, skipping experimental offsets"),
                     (false, true) => e.to_string(),
                     (false, false) => format!("{e}, skipping the other experimental offsets"),
-                },
-            )?;
+                }
+            })?;
             ordinary = Ordinary::Applied;
             Ok(())
         },
     );
+    if matches!(ordinary, Ordinary::Failed | Ordinary::Applied) {
+        sink.warn(guard::read_back(params, &curve, || card.curve(false)));
+    }
     let Err(e) = result else {
         sink.applied(last);
         return Ok(());
@@ -483,7 +573,7 @@ pub(crate) fn apply_one(
     match ordinary {
         Ordinary::Unopened(kind) => {
             if !first.is_empty() {
-                sink.skip(settings);
+                sink.skip(plan.settings);
                 sink.skip(last);
             }
             return Err(error(text).or_kind(kind).or_kind(ErrorKind::Device));
@@ -491,7 +581,7 @@ pub(crate) fn apply_one(
         Ordinary::Failed => sink.skip(last),
         Ordinary::NotRun => {
             sink.group(last, group_status(&e));
-            sink.skip(settings);
+            sink.skip(plan.settings);
         }
         Ordinary::Applied => sink.group(last, group_status(&e)),
     }
@@ -533,9 +623,14 @@ pub(crate) fn reset(
                     }
                     Ok(selected)
                 };
-                let ordinary =
-                    |report: Report<'_>| super::reset::reset_gpu_settings(dev, dry_run, report);
                 if dry_run {
+                    let ordinary = |report: Report<'_>| {
+                        let clear = || match select() {
+                            Ok(gpu) => curve::preview_clear(gpu),
+                            Err(e) => (vec![], Err(e)),
+                        };
+                        reset_with_curve(dev, true, clear, report)
+                    };
                     let preview = |sink: &mut Sink<'_>| {
                         let preview = rm::preview::offsets(select()?, Request::Reset)?;
                         sink.emit(Line::Out(preview.text()));
@@ -544,6 +639,13 @@ pub(crate) fn reset(
                     return reset_one(idx, true, sink, preview, ordinary, |()| Ok(Vec::new()));
                 }
                 rm::with_gpu_lock(&uuid, |lock| {
+                    let ordinary = |report: Report<'_>| {
+                        let clear = || match select() {
+                            Ok(gpu) => curve::clear(gpu, lock),
+                            Err(e) => (vec![], Err(e)),
+                        };
+                        reset_with_curve(dev, false, clear, report)
+                    };
                     let set = |_: &mut Sink<'_>| {
                         let request = Request::Reset;
                         let plan =
@@ -579,8 +681,8 @@ pub(crate) fn reset_each<D: Gpu>(
     mut operation: impl FnMut(u32, D, &mut Sink<'_>) -> Result<(), AppError>,
 ) -> bool {
     if let Some(gpus) = json {
-        return crate::collect(devices, gpus, |idx, dev, results| {
-            operation(idx, dev, &mut Sink::Json(results))
+        return crate::collect(devices, gpus, |idx, dev, events| {
+            operation(idx, dev, &mut Sink::Json(events))
         });
     }
     crate::for_each_device(devices, emit, |idx, dev| {
@@ -604,7 +706,7 @@ pub(crate) fn reset_one<P>(
     if let Err(e) = &set {
         sink.emit(Line::Err(format!("error[gpu {idx} experimental]: {e}")));
     }
-    let ordinary = ordinary(&mut |o| sink.report(o, reset_text));
+    let ordinary = ordinary(&mut |e| sink.report(e, reset_text));
     let (settings, plan) = match set {
         Ok(done) => done,
         Err(e) => {

@@ -13,7 +13,8 @@ group is replayed. No background process runs.
   Dry runs report known write blockers and exit nonzero.
 - `reset --experimental` zeros supported XBAR and SYS frequency and voltage
   offsets, attempts all ordinary resets and rechecks the offsets.
-  Any failure returns a nonzero exit status.
+  Any failure returns a nonzero exit status. It also clears
+  [curve point offsets](rm-curve.md#with-other-commands).
 
 ## Compatibility
 
@@ -72,7 +73,9 @@ lock, for `nvoc info --json`.
 - `failed` means that nothing was written, unless `error` ends with
   `the offsets may have been written`: then the driver or a check after the write
   reported a problem. Check `nvoc info`.
-- An apply checks the group first. If it cannot be written, it is `failed` and
+- An apply first checks `-m` without `-o` against [curve point offsets](rm-curve.md#refused--m).
+  If it is refused, it is `failed` and everything else is `skipped`.
+- Then it checks the group. If it cannot be written, it is `failed` and
   every ordinary setting is `skipped`. Otherwise the group is written last, and is
   `skipped` if an ordinary setting failed.
 - With `-c`, an apply first writes the lower frequency and higher voltage offsets.
@@ -83,7 +86,9 @@ lock, for `nvoc info --json`.
   changed the card in the meantime so that one more value would have to go first.
 - A reset starts with the group and lists what it clears. A voltage that nvoc
   cannot write on the card is not listed. All four settings are `failed` if nvoc
-  got no plan. The ordinary settings are always tried. If the check of the group
+  got no plan. `curve` follows if [point offsets](rm-curve.md#resets) had to be cleared.
+  The ordinary settings are tried even if the group failed, but `gpu_clocks` and
+  `mem_offset` can be [`failed` without a write](rm-curve.md#resets) to avoid raised clocks. If the check of the group
   after them fails, it is `failed` with the ending above.
 - `results` of a dry run are in the order of the real command.
 - A GPU can have `error` next to `results` if no result says what went wrong, for

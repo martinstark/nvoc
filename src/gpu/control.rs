@@ -27,6 +27,9 @@ pub trait Gpu: Copy {
     fn power_info(self) -> Result<PowerInfo>;
     /// The core offset the card has now, in MHz.
     fn gpu_offset(self) -> Result<i32>;
+    /// The offsets stored in the points of the V/F curve. NVML stores the core offset there.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn curve(self) -> std::result::Result<crate::rm::Reading, crate::rm::RmError>;
     fn lock_gpu_clocks(self, min: u32, max: u32) -> Result<()>;
     fn unlock_gpu_clocks(self) -> Result<()>;
     fn unlock_mem_clocks(self) -> Result<()>;
@@ -76,6 +79,11 @@ impl Gpu for NvmlDevice {
 
     fn gpu_offset(self) -> Result<i32> {
         nvml::device_get_clock_offsets(self, NvmlClockType::Graphics).map(|o| o.clockOffsetMHz)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn curve(self) -> std::result::Result<crate::rm::Reading, crate::rm::RmError> {
+        crate::rm::read_curve_of(self)
     }
 
     fn lock_gpu_clocks(self, min: u32, max: u32) -> Result<()> {
@@ -129,6 +137,7 @@ pub fn write<D: Gpu>(device: D, setting: &mut Setting, dry_run: bool) -> Result<
         Setting::MemOffset(mhz) => device.set_mem_offset(*mhz)?,
         Setting::DefaultPowerLimit { watts } => *watts = Some(device.reset_power_limit()?),
         Setting::Domain(..) => unreachable!("written as a group"),
+        Setting::ClearCurve => unreachable!("not written through NVML"),
     }
     Ok(())
 }

@@ -8,6 +8,9 @@ use crate::nvml::Result as NvmlResult;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod curve;
+
 fn uuid(id: u32) -> String {
     format!("GPU-00000000-0000-0000-0000-{id:012}")
 }
@@ -121,6 +124,14 @@ impl Gpu for Fake<'_> {
         self.check("gpu_offset")?;
         Ok(self.world.offset)
     }
+    /// Tests with a curve are in `curve`.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn curve(self) -> Result<rm::Reading, rm::RmError> {
+        Err(rm::RmError::ControlFailed {
+            command: 0x2080_902c,
+            status: 0x56,
+        })
+    }
     fn lock_gpu_clocks(self, min: u32, max: u32) -> NvmlResult<()> {
         self.check_no_record();
         self.call("lock_gpu_clocks", format!("{min} {max}"))
@@ -224,9 +235,9 @@ fn apply_results(statuses: [&str; 4]) -> Vec<Value> {
 fn reset_results(statuses: [&str; 5]) -> Vec<Value> {
     let requested = [
         json!({"setting": "gpu_offset", "requested_mhz": 0}),
+        json!({"setting": "mem_offset", "requested_mhz": 0}),
         json!({"setting": "gpu_clocks"}),
         json!({"setting": "mem_clocks"}),
-        json!({"setting": "mem_offset", "requested_mhz": 0}),
         json!({"setting": "power_limit", "requested_percent": 100}),
     ];
     let mut results = requested.to_vec();
@@ -251,9 +262,9 @@ const APPLY_CALLS: [&str; 4] = [
 
 const RESET_CALLS: [&str; 5] = [
     "0 set_gpu_offset 0",
+    "0 set_mem_offset 0",
     "0 unlock_gpu_clocks",
     "0 unlock_mem_clocks",
-    "0 set_mem_offset 0",
     "0 reset_power_limit",
 ];
 
@@ -389,12 +400,18 @@ fn apply_order_follows_the_current_offset() {
 #[test]
 fn offset_is_only_read_with_clocks_and_offset() {
     let world = with_offset(856);
-    for args in ["-o 0", "-c 200,2800", "-c 200,2800 -m 1 -p 100", "reset"] {
+    for args in ["-o 0", "-c 200,2800", "-c 200,2800 -m 1 -p 100"] {
         for suffix in ["", " --dry-run"] {
             assert!(run(&world, 1, &format!("{args}{suffix}")).1);
             assert_eq!(world.offset_reads.take(), [false; 0], "{args}{suffix}");
         }
     }
+    // A reset asks once, before it releases the clock lock.
+    let world = with_offset(0);
+    assert!(run(&world, 1, "reset --dry-run").1);
+    assert_eq!(world.offset_reads.take(), [false; 0]);
+    assert!(run(&world, 1, "reset").1);
+    assert_eq!(world.offset_reads.take(), [true]);
 }
 
 #[test]
@@ -438,7 +455,7 @@ fn json_reset_tries_everything() {
     assert_eq!(
         document["gpus"][0]["results"],
         json!(reset_results([
-            "failed", "failed", "applied", "applied", "failed"
+            "failed", "applied", "failed", "applied", "failed"
         ]))
     );
 }
@@ -684,12 +701,12 @@ fn text_lines_follow_each_write() {
             "0 locked",
             "0 set_gpu_offset 0",
             "out: gpu offset: reset",
+            "0 set_mem_offset 0",
+            "out: mem offset: reset",
             "0 unlock_gpu_clocks",
             "out: gpu clocks: reset",
             "0 unlock_mem_clocks",
             "out: mem clocks: reset",
-            "0 set_mem_offset 0",
-            "out: mem offset: reset",
             "0 reset_power_limit",
             "out: power limit: reset",
             "0 unlocked",
@@ -718,9 +735,9 @@ fn text_dry_runs() {
         [
             "out: gpu 0: Fake 0",
             "out: gpu offset: +0MHz (dry run)",
+            "out: mem offset: +0MHz (dry run)",
             "out: gpu clocks: reset (dry run)",
             "out: mem clocks: reset (dry run)",
-            "out: mem offset: +0MHz (dry run)",
             "out: power limit: default (dry run)",
         ]
     );
@@ -766,12 +783,12 @@ fn text_failures() {
             "0 set_gpu_offset 0",
             "err: error[gpu offset]: invalid argument",
             "err:   hint: clocks may remain elevated, try sudo nvoc -o 0",
+            "0 set_mem_offset 0",
+            "out: mem offset: reset",
             "0 unlock_gpu_clocks",
             "out: gpu clocks: reset",
             "0 unlock_mem_clocks",
             "err: error[mem clocks]: invalid argument",
-            "0 set_mem_offset 0",
-            "out: mem offset: reset",
             "0 reset_power_limit",
             "err: error[power limit]: invalid argument",
             "0 unlocked",
@@ -1028,8 +1045,10 @@ mod clock_record {
 mod experimental {
     use super::*;
     use crate::gpu::experimental::{
-        apply_one, each, preview_with, reset_each, reset_one, with_cleanup, Card, RunOrdinary,
+        apply_one, curve_with, each, preview_with, reset_each, reset_one, with_cleanup, Card,
+        RunOrdinary,
     };
+    use crate::gpu::guard::Curve;
     use crate::gpu::outcome::{Domain, Setting};
     use crate::rm::{preview::Preview, GroupError, Installed, Request, Written};
     use std::cell::Cell;
@@ -1194,6 +1213,10 @@ mod experimental {
                 return Err(NvmlError::GpuIsLost);
             }
             self.device.validate().map(|()| self.device)
+        }
+
+        fn curve(&self, always: bool) -> Curve {
+            Curve::of(self.device, always)
         }
 
         fn safer(&self, request: Request) -> Result<Option<Request>, GroupError> {
@@ -1970,7 +1993,10 @@ mod experimental {
                                 _ => Ok((targets.clone(), ())),
                             }
                         },
-                        |report| gpu::reset::reset_gpu_settings(dev, false, report),
+                        |report| {
+                            let clear = || panic!("no curve");
+                            gpu::reset::reset_with_curve(dev, false, clear, report)
+                        },
                         |()| match check {
                             Ok(()) => Ok(vec!["xbar offset: +0MHz".into()]),
                             Err(e) => Err(e.into()),
@@ -2030,9 +2056,9 @@ mod experimental {
                 };
                 expected.extend([
                     ("gpu_offset", "applied", ""),
+                    ("mem_offset", "applied", ""),
                     ("gpu_clocks", "applied", ""),
                     mem,
-                    ("mem_offset", "applied", ""),
                     ("power_limit", "applied", ""),
                 ]);
                 assert_eq!(summary(gpu), expected);
@@ -2046,12 +2072,12 @@ mod experimental {
         let ordinary = [
             "0 set_gpu_offset 0",
             "out: gpu offset: reset",
+            "0 set_mem_offset 0",
+            "out: mem offset: reset",
             "0 unlock_gpu_clocks",
             "out: gpu clocks: reset",
             "0 unlock_mem_clocks",
             "out: mem clocks: reset",
-            "0 set_mem_offset 0",
-            "out: mem offset: reset",
             "0 reset_power_limit",
             "out: power limit: reset",
         ];
@@ -2131,8 +2157,16 @@ mod experimental {
                     safer: safer(request, now),
                 })
             };
+            let read = |_: rm::Selected<'_>| {
+                Fake {
+                    id: 0,
+                    world: &world,
+                }
+                .curve()
+            };
+            let curve = |device: rm::Selected<'_>, always| curve_with(device, always, read);
             result = Some(finish(&world, params.json, |json, emit| {
-                preview_with(owner, &config.devices, params, json, emit, plan)
+                preview_with(owner, &config.devices, params, json, emit, curve, plan)
             }));
         });
         result.unwrap()

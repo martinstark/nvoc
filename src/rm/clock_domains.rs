@@ -154,6 +154,20 @@ pub(super) fn read_offsets<T: Transport>(
     }))
 }
 
+/// The GPC offset range and the raw control group it was read with.
+pub(super) fn gpc_group<T: Transport>(
+    device: &MappedDevice<T>,
+) -> Result<((i32, i32), Vec<u8>), RmError> {
+    let snapshot = inspect_group(device, false)?;
+    let range = snapshot
+        .domains
+        .iter()
+        .find(|d| d.id == Some(0))
+        .and_then(|d| d.offset_range_mhz)
+        .ok_or_else(|| invalid(GET_INFO, "GPC domain is missing"))?;
+    Ok((range, snapshot.control_bytes))
+}
+
 fn inspect_group<T: Transport>(
     device: &MappedDevice<T>,
     measure_clocks: bool,
@@ -359,7 +373,7 @@ fn query<T: Transport>(
             .control(device.subdevice_handle, command, buffer)
     }
 }
-fn require_size(command: u32, bytes: &[u8], size: usize) -> Result<(), RmError> {
+pub(super) fn require_size(command: u32, bytes: &[u8], size: usize) -> Result<(), RmError> {
     if bytes.len() == size {
         Ok(())
     } else {
@@ -367,11 +381,11 @@ fn require_size(command: u32, bytes: &[u8], size: usize) -> Result<(), RmError> 
     }
 }
 
-fn read_u32(bytes: &[u8], offset: usize) -> u32 {
+pub(super) fn read_u32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
 
-fn invalid(command: u32, reason: &'static str) -> RmError {
+pub(super) fn invalid(command: u32, reason: &'static str) -> RmError {
     RmError::InvalidResponse { command, reason }
 }
 

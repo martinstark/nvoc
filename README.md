@@ -50,6 +50,9 @@ sudo nvoc reset
 
 # Dry Run
 nvoc -c 200,2800 --dry-run
+
+# Show the voltage/frequency curve
+nvoc curve
 ```
 
 On Linux x86_64, only one nvoc command can change settings on a GPU at a
@@ -127,9 +130,15 @@ sudo nvoc -d "r:5060( Ti)?" -o 100
 
 A high core offset may only be stable with its clock lock. nvoc applies clocks,
 core offset, memory offset and power limit in that order, but if `-c` comes with
-an `-o` lower than the card's current offset, the core offset goes first. After a
-failure the rest is skipped. A reset clears the core offset before it unlocks the
-clocks, and tries every setting even if one fails.
+an `-o` lower than the card's current offset, the core offset goes first. The current
+offset is the highest one in the [curve](docs/rm-curve.md), or the one NVML reports if
+the curve cannot be read. On an edited curve, `-c` with `-o` can need
+[three writes](docs/rm-curve.md#order-of--c-and--o). After a failure the rest is skipped.
+
+A reset clears the core and memory offsets before it unlocks the GPU clocks. If it can
+still read a raised core offset, it leaves the GPU clocks locked and reports that as a
+failure. It tries the other settings even if one fails, except that the memory offset stays
+if setting it could bring back a core offset that was not cleared.
 
 With `--experimental`, an apply writes XBAR and SYS last. But with `-c`, each of
 their values that moves to the safe side, a lower frequency offset or a higher
@@ -158,14 +167,20 @@ sudo nvoc reset --json
   reset only, `mem_clocks`. A power reset has `requested_percent` 100. With
   `--experimental` there are also `xbar_offset` and `sys_offset` with
   `requested_mhz`, and `xbar_msvdd` and `sys_msvdd` with `requested_mv`.
+- `curve` is the step of `reset --experimental` that clears the curve points. It is
+  only there if it ran.
 - `status` is `applied`, `failed`, `skipped` (after a failure) or `preview`
-  (`--dry-run`).
+  (`--dry-run`). `skipped` means not set to the requested value. If the failed `error`
+  ends with `after the core offset was set to 0`, a skipped `gpu_offset` was set to 0 before.
 - `actual_w` is the power limit nvoc sent or would send, in watts after
   clamping to the card's limits. It is not read back from the card. Only
   `applied` and `preview` have it, and `reset --dry-run` does not.
 - An error that stops a whole GPU is in its entry, and one before any GPU is
   reached is at the top level. Both have `error` and `error_kind`:
   `permission`, `driver`, `device`, `unsupported`, `busy`, `lock` or `other`.
+  A reset also puts leftover [curve offsets](docs/rm-curve.md) there.
+- A GPU can have `warnings`, an array of texts about its curve. They are not repeated
+  on stderr. Without a warning the field is absent.
 - The output is one document (one line, wrapped here). Nothing is printed until
   the end, so if there is no document, the result is unknown.
 - Errors in the document are not repeated on stderr. Exit codes are the same as
@@ -238,6 +253,92 @@ A range does not mean that nvoc can write on this driver, `--dry-run` checks tha
 
 [direct rm docs](docs/rm-xbar-direct.md)
 
+### Voltage/frequency curve
+
+```bash
+# Every point: voltage, reported clock, base clock and stored offset
+nvoc curve
+nvoc curve --json
+
+# Preview, no root needed
+nvoc curve --experimental --dry-run --set 950mV=-15
+
+# Set points by voltage, point number or range
+sudo nvoc curve --experimental --set 950mV=-15 --set 78-79=-7.5
+sudo nvoc curve --experimental --file curve.txt
+
+# Several ranges in one write, then flat from 900 mV. Ranges include both ends and cannot overlap.
+# Example values from one RTX 5090, use your own
+sudo nvoc curve --experimental \
+  --set 450-800mV=0 \
+  --set 810-850mV=+600 \
+  --set 860-900mV=+856 \
+  --flatten 900mV
+
+# Lower everything above one point, so the curve is flat from there
+sudo nvoc curve --experimental --flatten 900mV
+
+# Set every point to 0, including what -o stored
+sudo nvoc curve --experimental --reset
+```
+
+> **Warning:** Curve edits use an undocumented NVIDIA interface. On one idle RTX 5090 with
+> driver 620.85.02, the curve edit in the recipe below, `curve --reset` and both resets worked
+> as described. What nvoc does after a failed step ran on a simulated GPU only.
+> **Load, suspend, reboot and other GPUs were not tested**, see
+> [what was tested](docs/rm-curve.md#what-was-tested).
+> Use `--dry-run` first, and disable any boot service that applies settings.
+
+**Apply `-c`, `-o`, `-m` and `-p` before the curve, and never `-m` after it.** Setting
+`-m`, even to its current value, overwrites every point offset.
+
+A point offset replaces the `-o` value at that point, it is not added to it.
+nvoc does not store curve edits, so keep the command or a `--file`.
+`-o` and `-m` replace all point offsets, and nvoc warns that you have to apply the curve again.
+There is one exception: `-m` without `-o` is refused if it would raise a point above stock,
+because it copies the graphics offset in `nvoc info` to every point. It is also refused if
+the curve is edited and that offset cannot be read. The error shows what to run instead.
+This was tested on a simulated GPU only, not on hardware.
+With `-o 856` active, `--set 950mV=-15` lowers that point by 871 MHz.
+
+For a first edit, start from an all-zero curve with a conservative `-c`:
+
+```bash
+sudo nvoc reset
+nvoc curve                                          # every offset should be +0MHz
+sudo nvoc -c 200,2000
+nvoc curve --experimental --dry-run --set 950mV=-15
+sudo nvoc curve --experimental --set 950mV=-15
+nvoc curve
+sudo nvoc curve --experimental --set 950mV=0
+nvoc curve
+```
+
+To recover, run `sudo nvoc reset --experimental` with a build that has `nvoc curve`.
+The reset of an older nvoc has no step that clears or checks point offsets.
+
+#### Offset and flat top in one edit
+
+```bash
+# Example values from one RTX 5090, use your own
+sudo nvoc -c 200,2860 -o 0 -m 3000 -p 105
+nvoc curve --experimental --dry-run --set 450-900mV=+856 --flatten 900mV
+sudo nvoc curve --experimental --set 450-900mV=+856 --flatten 900mV
+```
+
+This puts the offset into the curve up to 900 mV and lowers the points above it. The aim is
+that the GPU never asks for more than that voltage. The top clock is then the base clock at
+900 mV plus 856 MHz, about 2820 MHz on that card. Base clocks differ between GPUs and change
+slightly over time, so check yours with `nvoc curve`.
+
+- **Keep `-o` at 0.** If an older nvoc or another tool sets the memory offset later, the
+  curve falls back to stock clocks. With `-o 856` it would go back to the full overclock
+  without the flat top.
+- **Set `-c` first and keep it.** It still caps the clock if the curve is rewritten or the
+  edit does not become what you asked for.
+
+See [curve docs](docs/rm-curve.md) for more recipes, results, recovery and JSON fields.
+
 ### Experimental information
 
 ```bash
@@ -271,7 +372,7 @@ nvoc list --json
 ```
 $ nvoc capabilities
 version: 0.5.0
-features: apply.json, experimental.json, experimental.offsets, info.experimental_ranges, info.gpu_clock_lock, info.msvdd_ranges, info.offset_ranges, reset.json
+features: apply.json, curve.edit, curve.read, experimental.json, experimental.offsets, info.experimental_ranges, info.gpu_clock_lock, info.msvdd_ranges, info.offset_ranges, reset.json
 ```
 
 ```bash
@@ -314,8 +415,17 @@ sudo systemctl enable --now gpu-oc.service
 
 Replace the `ExecStart` arguments with your tuned values. Adjust the binary path to `/usr/local/bin/nvoc` if you installed from source.
 
+A service that sets `-o` replaces curve edits when it runs again. One that sets `-m` without
+`-o` can be refused then. See [boot services](docs/rm-curve.md#boot-services).
+
 On multi-GPU systems, pin by UUID (`-d GPU-...`) or by model (`-d name:5090`, or `-d "r:50[89]0"` for a regex match). NVML device indices aren't guaranteed stable across reboots.
 
 ## Limitations
 
-The NVML API only supports global clock offsets, not per-voltage-point adjustments. Fine-grained undervolting (setting a specific frequency at a specific voltage) is not possible. Tools like MSI Afterburner achieve this through a non-public API. This is an NVML limitation, not specific to `nvoc`.
+NVML only supports one graphics offset for the whole curve. Per-point offsets go
+through a non-public driver interface instead, see [curve docs](docs/rm-curve.md).
+That needs Linux x86_64 and a driver library that nvoc recognizes. Writing point
+offsets is experimental and was tested on one GPU only, not under load.
+
+nvoc sets offsets, not voltages. The voltages shown are those of the curve points,
+not measurements.

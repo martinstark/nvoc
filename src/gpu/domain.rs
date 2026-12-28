@@ -82,6 +82,11 @@ pub fn reset_power_limit(device: NvmlDevice) -> Result<u32> {
     Ok(mw_to_w(default_mw))
 }
 
+/// kHz to MHz or uV to mV, for display.
+pub fn kilo(value: impl Into<i64>) -> f64 {
+    value.into() as f64 / 1000.0
+}
+
 #[inline]
 pub fn mw_to_w(milliwatts: u32) -> u32 {
     milliwatts / hardware::MILLIWATTS_TO_WATTS

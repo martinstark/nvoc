@@ -19,7 +19,7 @@ mod tests;
 use cli::{ListFormat, Operation};
 use gpu::control::Gpu;
 use gpu::info::{collect_info, render_json_error, render_json_with_advanced, show_human};
-use gpu::outcome::{self, GpuResult, Line, Outcome, Report};
+use gpu::outcome::{self, Events, GpuResult, Line, Outcome, Report};
 use nvml::NvmlDevice;
 use nvml::NvmlError;
 
@@ -112,6 +112,14 @@ impl AppError {
         }
     }
 
+    /// This error, which ended an operation, together with one it did not cause.
+    pub fn and(self, other: &Self) -> Self {
+        let text = format!("{}, {}", self.text(), other.text());
+        Self::msg(self.domain, text)
+            .or_kind(self.kind)
+            .or_kind(other.kind)
+    }
+
     /// Set the kind, unless the error itself already gave one.
     pub fn or_kind(mut self, kind: ErrorKind) -> Self {
         if self.kind == ErrorKind::Other {
@@ -127,6 +135,13 @@ impl AppError {
             (_, Some(msg)) => msg,
             _ => "",
         }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl From<rm::RmError> for AppError {
+    fn from(error: rm::RmError) -> Self {
+        Self::msg("curve", error.to_string()).or_kind(error.kind())
     }
 }
 
@@ -273,21 +288,16 @@ fn ordinary_tuning<D: Gpu>(
 fn collect<D: Gpu>(
     devices: &[(u32, D)],
     gpus: &mut Vec<GpuResult>,
-    mut operation: impl FnMut(u32, D, &mut Vec<Outcome>) -> Result<(), AppError>,
+    mut operation: impl FnMut(u32, D, &mut Events) -> Result<(), AppError>,
 ) -> bool {
     for &(index, dev) in devices {
         let uuid = dev.uuid().ok();
-        let mut results = Vec::new();
+        let mut events = Events::default();
         let result = dev
             .validate()
             .map_err(|e| AppError::new("gpu", e).or_kind(ErrorKind::Device))
-            .and_then(|()| operation(index, dev, &mut results));
-        gpus.push(GpuResult {
-            index,
-            uuid,
-            results,
-            error: result.err(),
-        });
+            .and_then(|()| operation(index, dev, &mut events));
+        gpus.push(events.into_gpu(index, uuid, result));
     }
     gpus.iter().all(|gpu| gpu.error.is_none())
 }
@@ -307,13 +317,13 @@ fn tune<D: Gpu>(
             let name = dev.name().unwrap_or_else(|_| "unknown".into());
             emit(Line::Out(format!("gpu {idx}: {name}")));
             ordinary_tuning(dev, dry_run, || {
-                operation(dev, &mut |o| text(&o).into_iter().for_each(emit))
+                operation(dev, &mut |e| e.lines(text).into_iter().for_each(emit))
             })
         });
     };
-    collect(devices, gpus, |_, dev, results| {
+    collect(devices, gpus, |_, dev, events| {
         ordinary_tuning(dev, dry_run, || {
-            operation(dev, &mut |o| results.push(o)).map_err(AppError::reported)
+            operation(dev, &mut |e| events.add(e)).map_err(AppError::reported)
         })
     })
 }
@@ -331,7 +341,7 @@ fn tune_all<D: Gpu>(
             json,
             emit,
             outcome::reset_text,
-            |dev, report| gpu::reset::reset_gpu_settings(dev, *dry_run, report),
+            |dev, report| gpu::reset::reset_gpu_settings(dev, *dry_run, false, report),
         ),
         Operation::Overclock(params) => tune(
             devices,
@@ -398,9 +408,15 @@ fn run_operation(
         return Ok(());
     }
 
-    if config.operation.requires_root() {
-        gpu::validation::check_system_for_modification().map_err(|e| AppError::new("nvoc", e))?;
+    let allowed = if config.operation.requires_root() {
+        gpu::validation::check_system_for_modification().map_err(|e| AppError::new("nvoc", e))
+    } else {
+        Ok(())
+    };
+    if let Operation::Curve(args) = config.operation {
+        return gpu::curve::run(&config.devices, args, allowed);
     }
+    allowed?;
 
     // The experimental path owns its verified image. Legacy operations resolve separate handles.
     if config.operation.requests_experimental() {
@@ -443,7 +459,9 @@ fn run_operation(
         Operation::Reset { .. } | Operation::Overclock(_) => {
             tune_all(&devices, &config.operation, json, &Line::print)
         }
-        Operation::List(_) | Operation::Capabilities { .. } => unreachable!("handled above"),
+        Operation::List(_) | Operation::Curve(_) | Operation::Capabilities { .. } => {
+            unreachable!("handled above")
+        }
     };
 
     if !all_ok {

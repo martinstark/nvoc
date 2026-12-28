@@ -10,6 +10,10 @@ const SCHEMA: u32 = 1;
 const FEATURES: &[&str] = &[
     "apply.json",
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    "curve.edit",
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    "curve.read",
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     "experimental.json",
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     "experimental.offsets",
@@ -68,6 +72,8 @@ mod tests {
     #[test]
     fn features_listed_only_on_linux_x86_64() {
         for feature in [
+            "curve.edit",
+            "curve.read",
             "experimental.json",
             "experimental.offsets",
             "info.experimental_ranges",

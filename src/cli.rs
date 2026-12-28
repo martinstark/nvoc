@@ -5,6 +5,8 @@ use clap::{Arg, ArgAction, Command};
 use regex::Regex;
 use std::ffi::OsString;
 
+pub mod curve;
+
 #[derive(Debug, Clone)]
 pub enum DeviceRef {
     Index(u32),
@@ -56,8 +58,24 @@ pub struct OverclockParams {
     pub sys_msvdd: Option<i32>,
     pub memory_offset: Option<i32>,
     pub power_limit: Option<u32>,
+    /// `-d` was given.
+    pub names_device: bool,
     pub dry_run: bool,
     pub json: bool,
+}
+
+impl OverclockParams {
+    /// Nothing but `-o` and `-m` was given, apart from `--json`.
+    pub fn only_offsets(&self) -> bool {
+        let domains = [
+            self.xbar_offset,
+            self.sys_offset,
+            self.xbar_msvdd,
+            self.sys_msvdd,
+        ];
+        let others = self.clocks.is_some() || self.power_limit.is_some() || domains != [None; 4];
+        !(others || self.names_device || self.dry_run)
+    }
 }
 
 #[derive(Debug)]
@@ -66,6 +84,7 @@ pub enum Operation {
         json: bool,
         experimental: bool,
     },
+    Curve(curve::CurveArgs),
     Reset {
         experimental: bool,
         dry_run: bool,
@@ -96,6 +115,7 @@ impl Operation {
         match self {
             Operation::Reset { dry_run, .. } => !dry_run,
             Operation::Overclock(params) => !params.dry_run,
+            Operation::Curve(args) => args.edit.as_ref().is_some_and(|edit| !edit.dry_run),
             _ => false,
         }
     }
@@ -328,6 +348,7 @@ impl Config {
                             .help("Show XBAR/SYS ranges and measured clocks (read-only)"),
                     ),
             )
+            .subcommand(curve::command())
             .subcommand(
                 Command::new("list")
                     .about("List visible GPUs")
@@ -425,6 +446,13 @@ impl Config {
                     experimental: sub_matches.get_flag("experimental"),
                 },
             }),
+            Some(("curve", sub_matches)) => Ok(Config {
+                devices: sub_matches
+                    .get_one::<Devices>("device")
+                    .cloned()
+                    .unwrap_or_default(),
+                operation: Operation::Curve(curve::CurveArgs::from_matches(sub_matches)),
+            }),
             Some(("list", sub_matches)) => {
                 let format = if sub_matches.get_flag("uuid") {
                     ListFormat::UuidOnly
@@ -458,7 +486,7 @@ impl Config {
                     && power_limit.is_none()
                 {
                     return Err(Command::new(app::NAME)
-                        .error(clap::error::ErrorKind::MissingRequiredArgument, "No operation specified. Use a subcommand (info, list, reset, capabilities) or provide overclock options (-c, -o, -m, -p)."));
+                        .error(clap::error::ErrorKind::MissingRequiredArgument, "No operation specified. Use a subcommand (info, curve, list, reset, capabilities) or provide overclock options (-c, -o, -m, -p)."));
                 }
 
                 Ok(Config {
@@ -475,6 +503,8 @@ impl Config {
                         sys_msvdd: matches.get_one::<i32>("sys-msvdd-offset").copied(),
                         memory_offset,
                         power_limit,
+                        names_device: matches.value_source("device")
+                            == Some(clap::parser::ValueSource::CommandLine),
                         dry_run: matches.get_flag("dry-run"),
                         json: matches.get_flag("json"),
                     }),
@@ -1151,6 +1181,7 @@ mod tests {
             sys_msvdd: None,
             memory_offset: None,
             power_limit: None,
+            names_device: false,
             dry_run: true,
             json: false,
         })
@@ -1174,6 +1205,7 @@ mod tests {
             sys_msvdd: None,
             memory_offset: None,
             power_limit: None,
+            names_device: false,
             dry_run: false,
             json: false,
         })

@@ -39,6 +39,8 @@ pub enum Setting {
     },
     UnlockGpuClocks,
     UnlockMemClocks,
+    /// The curve step of an experimental reset, which clears every point.
+    ClearCurve,
     GpuOffset(i32),
     MemOffset(i32),
     /// `watts` is known once the limit is written or previewed.
@@ -59,6 +61,7 @@ impl Setting {
             Self::LockGpuClocks { .. } => "clocks",
             Self::UnlockGpuClocks => "gpu clocks",
             Self::UnlockMemClocks => "mem clocks",
+            Self::ClearCurve => "curve",
             Self::GpuOffset(_) => "gpu offset",
             Self::MemOffset(_) => "mem offset",
             Self::PowerLimit { .. } | Self::DefaultPowerLimit { .. } => "power limit",
@@ -75,6 +78,7 @@ impl Setting {
             ),
             Self::UnlockGpuClocks => ("gpu_clocks", String::new()),
             Self::UnlockMemClocks => ("mem_clocks", String::new()),
+            Self::ClearCurve => ("curve", String::new()),
             Self::GpuOffset(mhz) => ("gpu_offset", format!(",\"requested_mhz\":{mhz}")),
             Self::MemOffset(mhz) => ("mem_offset", format!(",\"requested_mhz\":{mhz}")),
             Self::PowerLimit { percent, watts: w } => (
@@ -136,8 +140,70 @@ impl Outcome {
     }
 }
 
-/// Receives each outcome as soon as it is known.
-pub type Report<'a> = &'a mut dyn FnMut(Outcome);
+/// What an apply or reset has to say.
+pub enum Event {
+    Outcome(Outcome),
+    /// About the curve. The command goes on.
+    Warning(String),
+    /// A failure that no outcome has. The command ends with a printed error.
+    Error(AppError),
+}
+
+impl From<Outcome> for Event {
+    fn from(outcome: Outcome) -> Self {
+        Self::Outcome(outcome)
+    }
+}
+
+impl Event {
+    pub fn lines(&self, text: fn(&Outcome) -> Vec<Line>) -> Vec<Line> {
+        match self {
+            Self::Outcome(outcome) => text(outcome),
+            Self::Warning(warning) => vec![Line::Err(format!("warning[curve]: {warning}"))],
+            Self::Error(error) => vec![Line::Err(error.to_string())],
+        }
+    }
+}
+
+/// Receives each event as soon as it is known.
+pub type Report<'a> = &'a mut dyn FnMut(Event);
+
+/// The events of one GPU, for JSON.
+#[derive(Default)]
+pub struct Events {
+    pub outcomes: Vec<Outcome>,
+    warnings: Vec<String>,
+    error: Option<AppError>,
+}
+
+impl Events {
+    pub fn add(&mut self, event: Event) {
+        match event {
+            Event::Outcome(outcome) => self.outcomes.push(outcome),
+            Event::Warning(warning) => self.warnings.push(warning),
+            Event::Error(error) => self.error = Some(error),
+        }
+    }
+
+    pub fn into_gpu(
+        self,
+        index: u32,
+        uuid: Option<String>,
+        result: Result<(), AppError>,
+    ) -> GpuResult {
+        let error = match (result.err(), self.error) {
+            (Some(ended), Some(error)) if !ended.printed => Some(ended.and(&error)),
+            (ended, error) => error.or(ended),
+        };
+        GpuResult {
+            index,
+            uuid,
+            results: self.outcomes,
+            warnings: self.warnings,
+            error,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Line {
@@ -207,6 +273,7 @@ pub struct GpuResult {
     pub index: u32,
     pub uuid: Option<String>,
     pub results: Vec<Outcome>,
+    pub warnings: Vec<String>,
     pub error: Option<AppError>,
 }
 
@@ -214,9 +281,14 @@ impl GpuResult {
     fn render_json(&self) -> String {
         let uuid = self.uuid.as_deref().map_or("null".into(), json::quoted);
         let results: Vec<String> = self.results.iter().map(Outcome::render_json).collect();
+        let warnings: Vec<String> = self.warnings.iter().map(|w| json::quoted(w)).collect();
+        let warnings = match &warnings[..] {
+            [] => String::new(),
+            _ => format!(",\"warnings\":[{}]", warnings.join(",")),
+        };
         let error = self.error.as_ref().filter(|e| !e.printed);
         format!(
-            "{{\"index\":{},\"uuid\":{uuid},\"results\":[{}]{}}}",
+            "{{\"index\":{},\"uuid\":{uuid},\"results\":[{}]{warnings}{}}}",
             self.index,
             results.join(","),
             error.map_or(String::new(), error_fields)
@@ -224,7 +296,7 @@ impl GpuResult {
     }
 }
 
-fn error_fields(error: &AppError) -> String {
+pub(super) fn error_fields(error: &AppError) -> String {
     format!(
         ",\"error\":{},\"error_kind\":\"{}\"",
         json::quoted(error.text()),

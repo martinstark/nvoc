@@ -220,7 +220,14 @@ fn preview_subprocess() {
                         || Ok(()),
                     )
                 };
-                crate::gpu::experimental::preview_with(owner, spec, params, json, emit, plan)
+                let curve = |device: crate::rm::Selected<'_>, always| {
+                    let unsupported = RmError::ControlFailed {
+                        command: 0x2080_902c,
+                        status: 0x56,
+                    };
+                    crate::gpu::experimental::curve_with(device, always, |_| Err(unsupported))
+                };
+                crate::gpu::experimental::preview_with(owner, spec, params, json, emit, curve, plan)
             });
             assert_eq!(
                 result.is_ok(),

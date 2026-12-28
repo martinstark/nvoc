@@ -211,7 +211,7 @@ impl<'a> Collector<'a> {
     }
 
     fn identity(&mut self) -> Option<(String, DeviceIdentity, u32)> {
-        let driver = self.text::<80>("nvmlSystemGetDriverVersion");
+        let driver = self.driver();
         let uuid = self.text::<80>("nvmlDeviceGetUUID");
         let pci = self.pci();
         let minor = self.scalar("nvmlDeviceGetMinorNumber");
@@ -227,6 +227,10 @@ impl<'a> Collector<'a> {
             },
             pci_id,
         ))
+    }
+
+    pub(super) fn driver(&mut self) -> Option<String> {
+        self.text::<80>("nvmlSystemGetDriverVersion")
     }
 
     pub(super) fn name(&mut self) -> Result<String> {

@@ -1,5 +1,7 @@
 //! RM errors that distinguish OS failures, driver status, ownership, and cleanup.
 
+use super::held::NV_ERR_NOT_SUPPORTED;
+use crate::ErrorKind;
 use std::{fmt, io, path::PathBuf};
 
 #[derive(Debug)]
@@ -71,6 +73,32 @@ pub(crate) enum RmError {
     Cleanup {
         errors: Vec<RmError>,
     },
+}
+
+impl RmError {
+    pub(crate) fn kind(&self) -> ErrorKind {
+        match self {
+            Self::DeviceOpen { source, .. }
+            | Self::Ioctl { source, .. }
+            | Self::Environment { source, .. }
+                if source.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                ErrorKind::Permission
+            }
+            Self::ControlFailed {
+                status: NV_ERR_NOT_SUPPORTED,
+                ..
+            }
+            | Self::UnsupportedDevice { .. } => ErrorKind::Unsupported,
+            Self::Nvml { source, .. } => ErrorKind::from(source),
+            Self::GpuNotFound { .. } | Self::AmbiguousGpu { .. } | Self::InvalidIdentity { .. } => {
+                ErrorKind::Device
+            }
+            Self::SessionInvalidated { .. } => ErrorKind::Other,
+            Self::OperationAndCleanup { operation, .. } => operation.kind(),
+            _ => ErrorKind::Driver,
+        }
+    }
 }
 
 impl fmt::Display for RmError {
