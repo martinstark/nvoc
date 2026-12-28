@@ -265,6 +265,14 @@ nvoc curve --experimental --dry-run --set 950mV=-15
 sudo nvoc curve --experimental --set 950mV=-15 --set 78-79=-7.5
 sudo nvoc curve --experimental --file curve.txt
 
+# Several ranges in one write, then flat from 900 mV. Ranges include both ends and cannot overlap.
+# Example values from one RTX 5090, use your own
+sudo nvoc curve --experimental \
+  --set 450-800mV=0 \
+  --set 810-850mV=+600 \
+  --set 860-900mV=+856 \
+  --flatten 900mV
+
 # Lower everything above one point, so the curve is flat from there
 sudo nvoc curve --experimental --flatten 900mV
 
