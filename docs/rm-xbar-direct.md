@@ -73,8 +73,8 @@ lock, for `nvoc info --json`.
 - `failed` means that nothing was written, unless `error` ends with
   `the offsets may have been written`: then the driver or a check after the write
   reported a problem. Check `nvoc info`.
-- An apply first checks `-o` and `-m` against [curve point offsets](rm-curve.md#with-other-commands).
-  If one is refused, it is `failed` and everything else is `skipped`.
+- An apply first checks `-m` without `-o` against [curve point offsets](rm-curve.md#refused--m).
+  If it is refused, it is `failed` and everything else is `skipped`.
 - Then it checks the group. If it cannot be written, it is `failed` and
   every ordinary setting is `skipped`. Otherwise the group is written last, and is
   `skipped` if an ordinary setting failed.

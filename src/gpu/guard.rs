@@ -38,8 +38,8 @@ pub enum State {
 #[derive(Debug)]
 pub struct Curve {
     pub state: State,
-    /// The highest and lowest offset of the points, if they can be read.
-    stored_khz: Option<(i32, i32)>,
+    /// What each point stores, if that can be read.
+    offsets_khz: Option<Vec<i32>>,
     graphics_mhz: Option<i32>,
 }
 
@@ -52,7 +52,7 @@ impl Curve {
         graphics: impl FnOnce() -> Option<i32>,
     ) -> Self {
         let graphics_mhz = (always || reading.is_ok()).then(graphics).flatten();
-        let stored_khz = reading.as_ref().ok().map(Reading::stored_khz);
+        let offsets_khz = reading.as_ref().ok().map(|r| r.offsets_khz().to_vec());
         let state = match reading {
             Ok(reading) if reading.cleared_under(graphics_mhz) => State::Cleared,
             Ok(reading) if reading.explained_by(graphics_mhz) => {
@@ -69,7 +69,7 @@ impl Curve {
         };
         Self {
             state,
-            stored_khz,
+            offsets_khz,
             graphics_mhz,
         }
     }
@@ -85,7 +85,7 @@ impl Curve {
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         Self {
             state: State::Unsupported,
-            stored_khz: None,
+            offsets_khz: None,
             graphics_mhz: always.then(graphics).flatten(),
         }
     }
@@ -95,7 +95,7 @@ impl Curve {
         if params.graphics_offset.is_none() && params.memory_offset.is_none() {
             return Self {
                 state: State::Unsupported,
-                stored_khz: None,
+                offsets_khz: None,
                 graphics_mhz: None,
             };
         }
@@ -106,66 +106,101 @@ impl Curve {
         self.graphics_mhz.map(|mhz| i64::from(mhz) * 1000)
     }
 
+    /// The highest and lowest offset of the points.
+    fn stored_khz(&self) -> Option<(i32, i32)> {
+        let offsets = || self.offsets_khz.iter().flatten().copied();
+        offsets().max().zip(offsets().min())
+    }
+
     /// The offset that raises clocks most. NVML's own can differ from what the points store.
     pub fn active_khz(&self) -> Option<i64> {
-        let highest = self.stored_khz.map(|(highest, _)| highest.into());
+        let highest = self.stored_khz().map(|(highest, _)| highest.into());
         highest.or_else(|| self.graphics_khz())
+    }
+
+    /// Whether setting every point to `mhz` lowers some edited points and raises others
+    /// above stock.
+    pub fn mixed_around(&self, mhz: i32) -> bool {
+        let khz = i64::from(mhz) * 1000;
+        let around = |(high, low): (i32, i32)| i64::from(low) < khz && khz < i64::from(high);
+        self.state == State::Edited && mhz > 0 && self.stored_khz().is_some_and(around)
     }
 }
 
-const OFFSET_REFUSED: &str = "nothing applied, -o may overwrite the curve point offsets that are \
-    set. Run `sudo nvoc curve --experimental --reset` first";
-const MEMORY_REFUSED: &str =
-    "nothing applied, -m overwrites the curve point offsets that are set. \
-    Run `sudo nvoc curve --experimental --reset`, apply -m together with any -o you want, \
-    then repeat the curve edits";
-const CLEARED_REFUSED: &str =
-    "nothing applied, every curve point stores 0 but NVML still reports a \
-    graphics offset, and -m may bring it back on every point. Pass -o as well, `-o 0` for stock";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
-    memory: bool,
-    pub reason: &'static str,
+    /// For a result, on one line.
+    reason: String,
+    /// For the terminal.
+    pub text: String,
 }
 
 impl Refusal {
-    /// The result of each requested setting.
-    pub fn outcome(self, setting: Setting) -> Outcome {
-        let refused = match setting {
-            Setting::MemOffset(_) => self.memory,
-            Setting::GpuOffset(_) => !self.memory,
-            _ => false,
+    /// `raised` is the offset that `-m` would put in every point, if it is known.
+    fn new(params: &OverclockParams, raised: Option<i32>, edited: bool) -> Self {
+        let why = match raised {
+            Some(mhz) => format!("to {mhz:+}MHz, which raises clocks."),
+            None => "to the graphics offset, which could not be read.".into(),
         };
-        let status = if refused {
-            Status::Failed(self.reason.into())
+        let why = format!("nothing applied: -m would also set every curve point {why}");
+        let how = if params.names_device {
+            "Choose the core offset in the same command. It applies to every GPU that -d selects:"
         } else {
-            Status::Skipped
+            "Choose the core offset in the same command:"
+        };
+        let command = |mhz| match params.memory_offset {
+            Some(memory) if params.only_offsets() => format!("sudo nvoc -o {mhz} -m {memory}"),
+            _ => format!("add -o {mhz}"),
+        };
+        let mut choices = vec![(command(0), "stock core clocks".to_owned())];
+        if let Some(mhz) = raised {
+            let effect = format!("{mhz:+}MHz on every point, raises clocks");
+            choices.push((command(mhz), effect));
+        }
+        let width = choices.iter().map(|c| c.0.len()).max().unwrap_or_default();
+        let rows = choices.iter();
+        let rows = rows.map(|(command, effect)| format!("\n    {command:width$}    {effect}"));
+        let mut text = format!("{why}\n  {how}{}", rows.collect::<String>());
+        let inline = choices.iter();
+        let inline = inline.map(|(command, effect)| format!("`{command}` ({effect})"));
+        let inline = inline.collect::<Vec<_>>().join(" or ");
+        let mut reason = format!("{why} {how} {inline}.");
+        if edited {
+            let again = "Then apply your curve edits again.";
+            text += &format!("\n  {again}");
+            reason += &format!(" {again}");
+        }
+        Self { reason, text }
+    }
+
+    /// The result of each requested setting.
+    pub fn outcome(&self, setting: Setting) -> Outcome {
+        let status = match setting {
+            Setting::MemOffset(_) => Status::Failed(self.reason.clone()),
+            _ => Status::Skipped,
         };
         Outcome { setting, status }
     }
-
-    pub fn error(self) -> AppError {
-        let domain = if self.memory {
-            "mem offset"
-        } else {
-            "gpu offset"
-        };
-        AppError::msg(domain, self.reason.into())
-    }
 }
 
-/// Whether `-o` and `-m` may go ahead, asked before anything is written. Setting the memory
-/// offset, even to its current value, puts the NVML graphics offset back in every point.
-/// After `-o 0` that is zero, and the graphics offset is always set first.
+/// Whether the settings may go ahead, asked before anything is written. Setting the memory
+/// offset, even to its current value, puts the NVML graphics offset back in every point. Only
+/// `-m` without `-o` is refused, if that would raise a point above stock or cannot be known.
 pub fn check(params: &OverclockParams, curve: &Curve) -> Result<Option<String>, Refusal> {
     let (graphics, memory) = (params.graphics_offset, params.memory_offset);
-    let refuse = |memory, reason| Err(Refusal { memory, reason });
     match (&curve.state, graphics, memory) {
-        (State::Edited, Some(0), _) => Ok(None),
-        (State::Edited, _, Some(_)) => refuse(true, MEMORY_REFUSED),
-        (State::Edited, Some(_), None) => refuse(false, OFFSET_REFUSED),
-        (State::Cleared, None, Some(_)) => refuse(true, CLEARED_REFUSED),
+        (State::Edited | State::Cleared, None, Some(_)) => {
+            let edited = curve.state == State::Edited;
+            let below = |khz| {
+                curve
+                    .stored_khz()
+                    .is_none_or(|(_, low)| i64::from(low) < khz)
+            };
+            match curve.graphics_khz() {
+                Some(khz) if khz <= 0 || !below(khz) => Ok(None),
+                _ => Err(Refusal::new(params, curve.graphics_mhz, edited)),
+            }
+        }
         (State::Unknown(error, _), ..) => Ok(Some(unchecked(error))),
         (State::LowZeros(_), Some(0), _) => Ok(None),
         (State::LowZeros(uv), ..) => Ok(Some(format!(
@@ -180,16 +215,41 @@ pub fn check(params: &OverclockParams, curve: &Curve) -> Result<Option<String>, 
     }
 }
 
-/// `-o 0` over point edits should have cleared them. Only a warning, because it was applied.
-pub fn read_back(before: &Curve, read: impl FnOnce() -> Curve) -> Option<String> {
-    if before.state != State::Edited {
-        return None;
-    }
+/// The option that replaces the point edits of this curve. `-m` alone, or else `-o`.
+pub fn replaced_by(params: &OverclockParams, curve: &Curve) -> Option<&'static str> {
+    let memory = params.memory_offset.map(|_| "-m");
+    let option = params.graphics_offset.map(|_| "-o").or(memory);
+    option.filter(|_| curve.state == State::Edited)
+}
+
+/// What became of point edits after `-o` or `-m`, also after a failure. A write can report an
+/// error and still take effect, so only the curve can tell.
+pub fn read_back(
+    params: &OverclockParams,
+    before: &Curve,
+    read: impl FnOnce() -> Curve,
+) -> Vec<String> {
+    let Some(option) = replaced_by(params, before) else {
+        return Vec::new();
+    };
     let curve = read();
-    match &curve.state {
-        State::Unknown(error, _) => Some(unchecked(error)),
-        _ => left_over(&curve).map(|left| format!("{left}, run `sudo nvoc reset --experimental`")),
+    if curve.offsets_khz.is_none() {
+        let error = match &curve.state {
+            State::Unknown(error, _) => error,
+            _ => "not supported",
+        };
+        let unchecked = unchecked(error);
+        return vec![format!(
+            "{option} may have replaced your curve edits, {unchecked}"
+        )];
     }
+    let replaced = (curve.offsets_khz != before.offsets_khz)
+        .then(|| format!("{option} replaced your curve edits, apply the curve again"));
+    let left = (params.graphics_offset == Some(0)).then(|| left_over(&curve));
+    let left = left
+        .flatten()
+        .map(|left| format!("{left}, run `sudo nvoc reset --experimental`"));
+    replaced.into_iter().chain(left).collect()
 }
 
 fn unchecked(error: &str) -> String {
@@ -197,7 +257,7 @@ fn unchecked(error: &str) -> String {
 }
 
 fn left_over(curve: &Curve) -> Option<String> {
-    let (highest, lowest) = curve.stored_khz.filter(|ends| *ends != (0, 0))?;
+    let (highest, lowest) = curve.stored_khz().filter(|ends| *ends != (0, 0))?;
     Some(format!(
         "curve point offsets remain, from {:+}MHz to {:+}MHz",
         kilo(lowest),
@@ -210,7 +270,7 @@ fn left_over(curve: &Curve) -> Option<String> {
 /// be read, so only `experimental` keeps the lock because of that.
 pub fn lock_needed(curve: &Curve, offset_failed: bool, experimental: bool) -> Option<String> {
     let reason = match (curve.active_khz(), &curve.state) {
-        (Some(khz), _) if khz > 0 => match curve.stored_khz {
+        (Some(khz), _) if khz > 0 => match curve.stored_khz() {
             Some(_) => format!("a curve point still stores {:+}MHz", kilo(khz)),
             None => format!("the graphics offset is still {:+}MHz", kilo(khz)),
         },
@@ -238,7 +298,7 @@ pub fn lock_needed(curve: &Curve, offset_failed: bool, experimental: bool) -> Op
 /// Why a reset leaves the memory offset alone after the core offset could not be cleared:
 /// setting it would raise points to the core offset that NVML still has.
 pub fn memory_keeps_points(curve: &Curve) -> Option<String> {
-    let (_, lowest) = curve.stored_khz?;
+    let (_, lowest) = curve.stored_khz()?;
     if curve.state == State::Explained {
         return None;
     }
@@ -262,7 +322,7 @@ pub fn after_reset(curve: &Curve, experimental: bool, report: Report<'_>) -> boo
         (_, Some(left)) => {
             // The experimental reset has no curve step for a table that `-o` explains.
             let next = "run `sudo nvoc curve --experimental --reset`, then `sudo nvoc reset`, \
-                and reboot if they persist";
+                both with this version of nvoc or newer, and reboot if they persist";
             (format!("{left}, {next}"), ErrorKind::Other)
         }
         _ => return true,

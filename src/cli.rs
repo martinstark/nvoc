@@ -58,8 +58,24 @@ pub struct OverclockParams {
     pub sys_msvdd: Option<i32>,
     pub memory_offset: Option<i32>,
     pub power_limit: Option<u32>,
+    /// `-d` was given.
+    pub names_device: bool,
     pub dry_run: bool,
     pub json: bool,
+}
+
+impl OverclockParams {
+    /// Nothing but `-o` and `-m` was given, apart from `--json`.
+    pub fn only_offsets(&self) -> bool {
+        let domains = [
+            self.xbar_offset,
+            self.sys_offset,
+            self.xbar_msvdd,
+            self.sys_msvdd,
+        ];
+        let others = self.clocks.is_some() || self.power_limit.is_some() || domains != [None; 4];
+        !(others || self.names_device || self.dry_run)
+    }
 }
 
 #[derive(Debug)]
@@ -487,6 +503,8 @@ impl Config {
                         sys_msvdd: matches.get_one::<i32>("sys-msvdd-offset").copied(),
                         memory_offset,
                         power_limit,
+                        names_device: matches.value_source("device")
+                            == Some(clap::parser::ValueSource::CommandLine),
                         dry_run: matches.get_flag("dry-run"),
                         json: matches.get_flag("json"),
                     }),
@@ -1163,6 +1181,7 @@ mod tests {
             sys_msvdd: None,
             memory_offset: None,
             power_limit: None,
+            names_device: false,
             dry_run: true,
             json: false,
         })
@@ -1186,6 +1205,7 @@ mod tests {
             sys_msvdd: None,
             memory_offset: None,
             power_limit: None,
+            names_device: false,
             dry_run: false,
             json: false,
         })

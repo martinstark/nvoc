@@ -7,8 +7,7 @@ each point. It uses an undocumented NVIDIA interface.
 > See [what was tested](#what-was-tested) before you rely on this.
 
 **Apply all other settings before the curve, and never `-m` after it.** Setting the
-memory offset, even to its current value, overwrites every point offset. nvoc refuses
-that, but older versions and other tools do not.
+memory offset, even to its current value, overwrites every point offset.
 
 ## What was tested
 
@@ -20,7 +19,7 @@ On that one GPU, idle, reading the curve after each step:
 | `--set 450-900mV=+856 --flatten 900mV` on an all-zero curve, no `-o` | All 127 points applied in one edit. The same reported curve |
 | `-x 90` (from 100), then `-p 105` and `-c 200,2860` (both already set) on a flattened curve | Each left every point offset as it was |
 | `-m 3000` on a flattened curve, with a build that did not refuse it | NVML offset 856: every point went back to +856, and the reported top rose from 2820 to 4095 MHz. NVML offset 0: every point went to 0 |
-| `-m 3000` on a flattened curve, current build | Refused, curve unchanged |
+| `-m 3000` on a flattened curve with NVML at 856, with a build that refused every `-m` without `-o 0` on an edited curve | Refused, curve unchanged |
 | `curve --reset` with `-o 856` active | Every point stored 0, but NVML still reported 856. `-m` without `-o` was then refused |
 | `-o 0` alone, and `-c 200,2860 -o 0 -m 3000`, on an edited curve with NVML at 0 | Every point stored 0. With `-c`, the offset was written before the clock lock |
 | `-c 200,2860 -o 500` after `curve --reset`, with NVML still at 856 | The clock lock was written first, then every point stored +500 |
@@ -37,6 +36,8 @@ Not tested:
 - suspend and reboot
 - `-y`, `-xm` and `-ym` on an edited curve
 - `--file`, edits of single points, and offsets other than the ones above
+- `-o` and `-m` on an edited curve as [described below](#with-other-commands): the warnings, the
+  refusal and the order with three writes. These ran on a simulated GPU only
 - the boot service below
 - a step that fails, and the clock lock that nvoc then keeps. These ran on a simulated GPU only
 - any other GPU, board or driver
@@ -150,8 +151,8 @@ and 910 mV a base of 2047 MHz, so the 2860 MHz limit sits at about 910 mV:
 | `--set 450-895mV=+856 --set 900mV=+895 --flatten 900mV` | Requests 2860 MHz at a lower voltage. 900 mV is raised, so its stability is untested |
 
 - Only the first of these was written to a GPU.
-- To change `-m` later, repeat both commands with the new value. nvoc refuses `-m` alone
-  while the curve is edited.
+- To change `-m` later, repeat both commands with the new value. With `-o 0`, `-m` alone
+  replaces the curve with the stock one.
 - With `-o 856` already active, `--flatten 900mV` alone gives the same curve, but without
   the safer fallback.
 - Wide edits may end as `partial` on boards that hold low points at 0.
@@ -170,19 +171,17 @@ so `-m` and a nonzero `-o` warn before they go ahead, also in a dry run:
 warning[curve]: points up to 790mV store 0 and may be overwritten
 ```
 
-With `--json`, warnings are in `gpus[].warnings` instead, and the setting that was refused
-is `failed` while all others are `skipped`.
+With `--json`, warnings are in `gpus[].warnings` instead.
 
-There is no warning with `-o 0`, and `reset --experimental` needs no curve step for it.
+There is no such warning with `-o 0`, and `reset --experimental` needs no curve step for it.
 A uniform edit within 15 MHz of the graphics offset is not recognized as an edit.
 
 | Command | With point edits in place |
 | --- | --- |
-| `-o N` | Refused for that GPU before anything is applied. Run `curve --reset` first |
-| `-o 0` | Applied, then the curve is read and leftover offsets are a warning. This can remove a flatten and so raise the top of the curve |
-| `-m N`, also `-m 0` or the current value | Refused in the same way, because it puts the NVML graphics offset back in every point |
-| `-o 0 -m N` | Applied like `-o 0`. The graphics offset is set first, so `-m` puts 0 in every point |
-| `-m N` with every point at 0 | Refused if NVML still reports a graphics offset more than 15 MHz from 0. Pass `-o` as well, `-o 0` for stock. If that offset cannot be read, it warns and continues, also if every point stores the same other offset |
+| `-o N`, with or without `-m` | Applied, with a warning that the edits were replaced. Every point then stores N |
+| `-o 0` | The same, and leftover offsets are a second warning. This can remove a flatten and so raise the top of the curve, but not above stock |
+| `-m N` without `-o`, also `-m 0` or the current value | Copies the NVML graphics offset to every point. [Refused](#refused--m) if that raises a point above stock, or if the offset cannot be read. Otherwise applied with the same warning |
+| `-m N` with every point at 0 | Refused in the same way if NVML still reports a graphics offset of more than 15 MHz. If that offset cannot be read, it warns and continues, also if every point stores the same other offset |
 | `-c`, `-p`, `-x` | Applied without looking at the curve. They left it unchanged when [tested](#what-was-tested) |
 | `-y`, `-xm`, `-ym` | Applied without looking at the curve. Whether they disturb it was not tested |
 | `reset` | See [resets](#resets). It has no curve step, but `-o 0` should clear the points |
@@ -191,10 +190,52 @@ A uniform edit within 15 MHz of the graphics offset is not recognized as an edit
 If the curve cannot be read, `-o` and `-m` print a warning and continue as if there were
 no point edits.
 
-With `-c` and `-o` in one command, the lower core offset goes before the clocks, and a higher
+After `-o` or `-m`, also if a step failed, nvoc reads the curve and warns if a stored offset
+changed:
+
+```text
+warning[curve]: -o replaced your curve edits, apply the curve again
+```
+
+It names `-m` only if there was no `-o`. If the curve cannot be read, the edits "may have" been
+replaced. A dry run says "would replace".
+
+### Refused `-m`
+
+`-m` without `-o` is refused before anything is written if NVML reports a graphics offset above
+0 and a point stores less than that. This has no tolerance once the curve counts as edited:
+
+```text
+error[mem offset]: nothing applied: -m would also set every curve point to +856MHz, which raises clocks.
+  Choose the core offset in the same command:
+    sudo nvoc -o 0 -m 3000      stock core clocks
+    sudo nvoc -o 856 -m 3000    +856MHz on every point, raises clocks
+  Then apply your curve edits again.
+```
+
+If the command had other options, the choices are `add -o 0` and `add -o 856`. `-o` applies to
+every GPU that `-d` selects. With `--json`, the same text is on one line in the `failed`
+`mem_offset` result, and all other settings are `skipped`.
+
+### Order of `-c` and `-o`
+
+With `-c` and `-o` in one command, a lower core offset goes before the clocks, and any other
 one after them. "Lower" is compared with the highest offset that a point stores. If the curve
 cannot be read, it is compared with what NVML reports, and the order can then be wrong if the
 two differ, for example after `curve --reset`.
+
+On an edited curve, a positive `-o` can be lower than some points and higher than others. No
+single write is then safe with both the old and the new clock lock, so nvoc sets the core offset
+to 0, then the clocks, then the new offset.
+
+- The results have one `gpu_offset`, in the place of the last write.
+- If the first write fails, `gpu_offset` is `failed` and the rest is `skipped`.
+- If the clocks or the last write fail, the result's `error` ends with
+  `after the core offset was set to 0`. If the clocks failed, `gpu_offset` is `skipped`
+  although the core offset is 0.
+- A dry run shows it as a warning.
+
+Without `-c`, nvoc writes the new offset directly, under the clock lock that is there.
 
 ### Resets
 
@@ -208,7 +249,8 @@ Both use the same order for every curve:
 
 - If the lock is kept, `gpu clocks` fails with the reason. The other steps are still tried.
 - If the graphics offset can never be cleared, run `sudo nvoc curve --experimental --reset`,
-  then `sudo nvoc reset`. Neither reset has a curve step for what `-o` stored.
+  then `sudo nvoc reset`, both with this version of nvoc or newer, because older ones have no
+  `curve`. Neither reset has a curve step for what `-o` stored.
 - If the graphics offset could not be cleared, setting the memory offset could put it back in
   points that are lower now. Then `mem offset` is not reset and fails with that reason.
 - If the curve cannot be read, step 3 uses the graphics offset that NVML reports. It counts
@@ -229,8 +271,9 @@ All of these commands stay silent if the driver has no such interface for the GP
 
 ### Boot services
 
-A service that sets a nonzero `-o`, or `-m` without `-o 0`, fails if it runs again while
-point edits are in place. This form can run again, because `-o 0 -m` should clear the points:
+A service that sets `-o` also succeeds on an edited curve and replaces it. The warning is
+only in its log. One that sets `-m` without `-o` can be [refused](#refused--m). To keep the
+curve, apply it again after the settings:
 
 ```ini
 ExecStart=/usr/bin/nvoc -c 200,2860 -o 0 -m 3000 -p 105

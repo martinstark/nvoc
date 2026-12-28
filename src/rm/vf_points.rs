@@ -138,6 +138,10 @@ impl Reading {
             && graphics_mhz.is_some_and(|mhz| i64::from(mhz).abs() * 1000 > TOLERANCE_KHZ)
     }
 
+    pub(crate) fn offsets_khz(&self) -> &[i32] {
+        &self.table.offsets_khz
+    }
+
     /// The highest and lowest stored offsets. A table always has points.
     pub(crate) fn stored_khz(&self) -> (i32, i32) {
         let offsets = || self.table.offsets_khz.iter().copied();

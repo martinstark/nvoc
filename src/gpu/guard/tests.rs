@@ -145,27 +145,51 @@ fn in_state(state: State) -> Curve {
 }
 
 #[test]
-fn edited_and_cleared_curves_refuse_what_would_overwrite_them() {
-    let ok = Ok(None);
-    let refuse = |memory, reason| Err(Refusal { memory, reason });
-    let (offset, memory) = (refuse(false, OFFSET_REFUSED), refuse(true, MEMORY_REFUSED));
-    let cleared = refuse(true, CLEARED_REFUSED);
-    for (state, expected) in [
-        (
-            State::Edited,
-            [&ok, &ok, &offset, &memory, &memory, &memory],
-        ),
-        (State::Cleared, [&ok, &ok, &ok, &ok, &cleared, &cleared]),
-        (State::Explained, [&ok; 6]),
-        (State::Unsupported, [&ok; 6]),
+fn only_memory_alone_that_raises_points_is_refused() {
+    use State::*;
+    // (points, NVML offset, state, whether `-m` alone is refused)
+    for (points, graphics, state, refused) in [
+        (&[856, -1000][..], Some(856), Edited, true),
+        (&[856, 855], Some(856), Edited, true),
+        (&[900, 856], Some(856), Edited, false),
+        (&[900, 900], Some(500), Edited, false),
+        (&[500, 500], Some(900), Edited, true),
+        (&[10, -1000], Some(1), Edited, true),
+        (&[856, -1000], Some(0), Edited, false),
+        (&[856, -1000], Some(-50), Edited, false),
+        (&[856, -1000], None, Edited, true),
+        (&[0, 0], Some(856), Cleared, true),
+        (&[0, 0], Some(-856), Cleared, false),
+        (&[0, 0], Some(15), Explained, false),
+        (&[856, 856], Some(860), Explained, false),
+        (&[0, 0], None, OffsetUnread, false),
     ] {
-        let curve = in_state(state);
-        for (args, expected) in ALL.into_iter().zip(expected) {
-            assert_eq!(&check(&params(args), &curve), expected, "{args}");
+        let curve = curve(table(points), graphics);
+        assert_eq!(curve.state, state);
+        for args in ALL {
+            let context = format!("{points:?} {graphics:?} {args}");
+            let alone = !args.contains("-o");
+            let result = check(&params(args), &curve);
+            assert_eq!(result.is_err(), refused && alone, "{context}");
+            let edited = state == Edited;
+            let option = if alone { "-m" } else { "-o" };
+            let replaced = replaced_by(&params(args), &curve);
+            assert_eq!(replaced, edited.then_some(option), "{context}");
+        }
+        for args in ["-c 200,3000 -p 100", "--experimental -x 5"] {
+            assert_eq!(check(&params(args), &curve), Ok(None));
+            assert_eq!(replaced_by(&params(args), &curve), None);
         }
     }
-    for reason in [OFFSET_REFUSED, MEMORY_REFUSED, CLEARED_REFUSED] {
-        assert!(reason.starts_with("nothing applied, "));
+}
+
+#[test]
+fn a_change_between_the_highest_and_lowest_point_is_noticed() {
+    let params = params("-o 5");
+    let before = curve(table(&[856, 300, -1000]), Some(856));
+    for (after, changed) in [([856, 300, -1000], false), ([856, 301, -1000], true)] {
+        let warnings = read_back(&params, &before, || curve(table(&after), Some(5)));
+        assert_eq!(!warnings.is_empty(), changed);
     }
 }
 

@@ -8,7 +8,7 @@ use super::{
         apply_text, reset_text, Domain, Event, Events, GpuResult, Line, Outcome, Report, Setting,
         Status,
     },
-    overclock::ordered,
+    overclock::{ordered, Plan},
     reset::reset_with_curve,
     resolve_with,
 };
@@ -89,8 +89,8 @@ impl Sink<'_> {
         }
     }
 
-    fn warn(&mut self, warning: Option<String>) {
-        if let Some(warning) = warning {
+    fn warn(&mut self, warnings: impl IntoIterator<Item = String>) {
+        for warning in warnings {
             self.report(Event::Warning(warning), apply_text);
         }
     }
@@ -187,7 +187,7 @@ pub(crate) fn curve_with<'a>(
     Curve::new(read(device), always, graphics)
 }
 
-/// Nothing is tried if `-o` or `-m` is refused. `safer` is only for the order of the results.
+/// Nothing is tried if `-m` is refused. `safer` is only for the order of the results.
 fn refused(
     params: &OverclockParams,
     sink: &mut Sink<'_>,
@@ -202,7 +202,7 @@ fn refused(
         let outcomes = all.into_iter().map(|setting| refusal.outcome(setting));
         events.outcomes.extend(outcomes);
     }
-    sink.in_outcome(error(refusal.reason.into()))
+    sink.in_outcome(error(refusal.text))
 }
 
 pub(crate) fn preview_with(
@@ -222,7 +222,9 @@ pub(crate) fn preview_with(
             return Err(power_failed(params, sink, e.clone()));
         }
         let curve = Curve::for_apply(params, |always| curve(device, always));
-        let settings = ordered(params, curve.active_khz());
+        let ordinary = Plan::new(params, &curve);
+        let warnings = ordinary.preview_warnings();
+        let settings = ordinary.settings;
         match guard::check(params, &curve) {
             Ok(warning) => sink.warn(warning),
             Err(refusal) => {
@@ -238,6 +240,7 @@ pub(crate) fn preview_with(
                 return Err(sink.in_outcome(error(e.to_string())));
             }
         };
+        sink.warn(warnings);
         let safer = preview.safer.filter(|_| params.clocks.is_some());
         let (first, last) = split(params, safer);
         let show = |sink: &mut Sink<'_>, settings: Vec<Setting>| {
@@ -471,12 +474,12 @@ pub(crate) fn apply_one(
         Err(e) => return Err(power_failed(params, sink, e)),
     };
     let curve = Curve::for_apply(params, |always| card.curve(always));
-    let settings = ordered(params, curve.active_khz());
+    let plan = Plan::new(params, &curve);
     match guard::check(params, &curve) {
         Ok(warning) => sink.warn(warning),
         Err(refusal) => {
             let safer = || card.safer(request(params)).ok()?;
-            return Err(refused(params, sink, refusal, settings, safer));
+            return Err(refused(params, sink, refusal, plan.settings, safer));
         }
     }
     let safer = match params.clocks.map(|_| card.safer(request(params))) {
@@ -484,7 +487,7 @@ pub(crate) fn apply_one(
         Some(Ok(safer)) => safer,
         Some(Err(e)) => {
             sink.group(group(params), group_status(&e));
-            sink.skip(settings);
+            sink.skip(plan.settings);
             return Err(sink.in_outcome(error(e.reason)));
         }
     };
@@ -495,7 +498,7 @@ pub(crate) fn apply_one(
         }
         if let Err(e) = card.set(safer, [None; 2], None, &mut |_, _| Ok(())) {
             sink.group(first, group_status(&e));
-            sink.skip(settings);
+            sink.skip(plan.settings);
             sink.skip(last);
             let error = error(format!("{e}, skipping the other settings"));
             return Err(if e.written == Written::Yes {
@@ -523,7 +526,7 @@ pub(crate) fn apply_one(
             if gets_safer && params.clocks.is_some() {
                 return Err(LESS_SAFE.into());
             }
-            if settings.is_empty() {
+            if plan.settings.is_empty() {
                 return Ok(());
             }
             let device = card.open_ordinary().map_err(|e| {
@@ -532,19 +535,19 @@ pub(crate) fn apply_one(
             })?;
             ordinary = Ordinary::Failed;
             let report = &mut |e| sink.report(e, apply_text);
-            super::overclock::write_all(device, settings.clone(), false, report).map_err(
-                |e| match (first.is_empty(), last.is_empty()) {
+            plan.write(device, false, report).map_err(|e| {
+                match (first.is_empty(), last.is_empty()) {
                     (true, _) => format!("{e}, skipping experimental offsets"),
                     (false, true) => e.to_string(),
                     (false, false) => format!("{e}, skipping the other experimental offsets"),
-                },
-            )?;
+                }
+            })?;
             ordinary = Ordinary::Applied;
             Ok(())
         },
     );
     if matches!(ordinary, Ordinary::Failed | Ordinary::Applied) {
-        sink.warn(guard::read_back(&curve, || card.curve(false)));
+        sink.warn(guard::read_back(params, &curve, || card.curve(false)));
     }
     let Err(e) = result else {
         sink.applied(last);
@@ -570,7 +573,7 @@ pub(crate) fn apply_one(
     match ordinary {
         Ordinary::Unopened(kind) => {
             if !first.is_empty() {
-                sink.skip(settings);
+                sink.skip(plan.settings);
                 sink.skip(last);
             }
             return Err(error(text).or_kind(kind).or_kind(ErrorKind::Device));
@@ -578,7 +581,7 @@ pub(crate) fn apply_one(
         Ordinary::Failed => sink.skip(last),
         Ordinary::NotRun => {
             sink.group(last, group_status(&e));
-            sink.skip(settings);
+            sink.skip(plan.settings);
         }
         Ordinary::Applied => sink.group(last, group_status(&e)),
     }

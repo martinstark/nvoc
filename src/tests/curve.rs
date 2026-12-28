@@ -6,7 +6,7 @@ use crate::gpu::{
     experimental::{
         apply_one, curve_with, preview_with, reset_each, reset_one, Card, RunOrdinary, Sink,
     },
-    guard::Curve,
+    guard::{self, Curve},
     outcome::{Domain, Setting},
 };
 use crate::rm::{GroupError, Installed, Reading, Request, RmError};
@@ -36,7 +36,10 @@ struct Sim {
     history: RefCell<Vec<(String, State)>>,
     /// The RM status of a curve that cannot be read.
     curve_status: Option<u32>,
+    /// The curve cannot be read after the first write.
+    curve_lost: bool,
     nvml_error: Option<NvmlError>,
+    /// "second offset" is the second write of the core offset.
     fail: Option<(&'static str, Failure)>,
     run: rm::Temp,
 }
@@ -52,6 +55,7 @@ impl Sim {
             }),
             history: RefCell::default(),
             curve_status: None,
+            curve_lost: false,
             nvml_error: None,
             fail: None,
             run: rm::Temp::default(),
@@ -63,13 +67,19 @@ impl Sim {
     }
 
     fn write(&self, name: &str, change: impl FnOnce(&mut State)) -> NvmlResult<()> {
-        let failure = self.fail.filter(|(call, _)| *call == name).map(|f| f.1);
+        let again = name == "offset" && self.calls().contains(&"offset".to_owned());
+        let fails = |call| call == name || again && call == "second offset";
+        let failure = self.fail.filter(|f| fails(f.0)).map(|f| f.1);
         if failure != Some(Failure::Refused) {
             change(&mut self.state.borrow_mut());
         }
         let state = self.state.borrow().clone();
         self.history.borrow_mut().push((name.into(), state));
         failure.map_or(Ok(()), |_| Err(NvmlError::InvalidArgument))
+    }
+
+    fn curve_state(&self) -> guard::State {
+        Curve::of(self, false).state
     }
 
     fn calls(&self) -> Vec<String> {
@@ -172,7 +182,8 @@ impl Gpu for &Sim {
         self.nvml_error.clone().map_or(Ok(mhz), Err)
     }
     fn curve(self) -> Result<Reading, RmError> {
-        if let Some(status) = self.curve_status {
+        let lost = self.curve_lost && !self.calls().is_empty();
+        if let Some(status) = self.curve_status.or(lost.then_some(0x1f)) {
             let command = 0x2080_902c;
             return Err(RmError::ControlFailed { command, status });
         }
@@ -282,97 +293,506 @@ fn rows(gpu: &Value) -> Vec<(&str, &str, &str)> {
         .collect()
 }
 
+/// The command and what it does, for the terminal and for a document.
+const TWO_WAYS: [&str; 2] = [
+    "  Choose the core offset in the same command:
+    sudo nvoc -o 0 -m 5      stock core clocks
+    sudo nvoc -o 856 -m 5    +856MHz on every point, raises clocks",
+    "Choose the core offset in the same command: `sudo nvoc -o 0 -m 5` (stock core clocks) \
+     or `sudo nvoc -o 856 -m 5` (+856MHz on every point, raises clocks).",
+];
+const RAISES: &str =
+    "nothing applied: -m would also set every curve point to +856MHz, which raises clocks.";
+const AGAIN: &str = "Then apply your curve edits again.";
+
 #[test]
-fn a_refused_offset_is_reported_and_nothing_is_written() {
-    let memory = "nothing applied, -m overwrites the curve point offsets that are set. ";
-    let offset = "nothing applied, -o may overwrite the curve point offsets that are set. ";
-    let cleared = "nothing applied, every curve point stores 0 but NVML still reports ";
-    for (points, args, refused, reason, order) in [
+fn a_refusal_shows_the_commands_to_use() {
+    let unread = "nothing applied: -m would also set every curve point to the graphics offset, \
+                  which could not be read.";
+    let one_way = [
+        "  Choose the core offset in the same command:
+    sudo nvoc -o 0 -m 5    stock core clocks",
+        "Choose the core offset in the same command: `sudo nvoc -o 0 -m 5` (stock core clocks).",
+    ];
+    let timeout = Some(NvmlError::Timeout);
+    for (points, nvml_error, text, reason) in [
         (
             EDITED,
-            "-c 200,3000 -o 900 -p 100",
-            "gpu_offset",
-            offset,
-            &["gpu_clocks", "gpu_offset", "power_limit"][..],
-        ),
-        (
-            EDITED,
-            "-c 200,3000 -o 5 -m 5",
-            "mem_offset",
-            memory,
-            &["gpu_offset", "gpu_clocks", "mem_offset"],
+            None,
+            format!("{RAISES}\n{}\n  {AGAIN}", TWO_WAYS[0]),
+            format!("{RAISES} {} {AGAIN}", TWO_WAYS[1]),
         ),
         (
             [0; 4],
-            "-c 200,3000 -m 5",
-            "mem_offset",
-            cleared,
-            &["gpu_clocks", "mem_offset"],
+            None,
+            format!("{RAISES}\n{}", TWO_WAYS[0]),
+            format!("{RAISES} {}", TWO_WAYS[1]),
+        ),
+        (
+            EDITED,
+            timeout,
+            format!("{unread}\n{}\n  {AGAIN}", one_way[0]),
+            format!("{unread} {} {AGAIN}", one_way[1]),
         ),
     ] {
-        // XBAR goes first with a value below 100, and last with one above it.
-        for xbar in ["", "-x 0", "-x 200"] {
-            let mut order = order.to_vec();
-            match xbar {
-                "-x 0" => order.insert(0, "xbar_offset"),
-                "-x 200" => order.push("xbar_offset"),
-                _ => {}
-            }
-            let experimental = if xbar.is_empty() {
-                ""
-            } else {
-                "--experimental"
-            };
-            let args = format!("{experimental} {xbar} {args}");
-            let sim = Sim::new(&points, 856);
-            let (gpu, ok) = sim.json(&args);
-            assert!(!ok);
-            assert_eq!(sim.calls(), [""; 0], "{args}");
-            let rows = rows(&gpu);
-            assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), order);
-            for (setting, status, error) in rows {
-                if setting == refused {
-                    assert_eq!(status, "failed");
-                    assert!(error.starts_with(reason), "{error}");
-                } else {
-                    assert_eq!((status, error), ("skipped", ""), "{args}");
-                }
-            }
-            assert!(gpu.get("error").is_none() && gpu.get("warnings").is_none());
-
-            let (lines, ok) = sim.run(&args);
-            assert!(!ok);
-            assert_eq!(lines.len(), 2, "{lines:?}");
-            assert!(matches!(&lines[1], Line::Err(e) if e.contains(reason)));
-            assert_eq!(sim.calls(), [""; 0]);
-        }
-        let sim = Sim::new(&points, 856);
-        let (gpu, ok) = sim.json(&format!("{args} --dry-run"));
+        let sim = || {
+            let mut sim = Sim::new(&points, 856);
+            sim.nvml_error = nvml_error.clone();
+            sim
+        };
+        let refused = sim();
+        let (lines, ok) = refused.run("-m 5");
         assert!(!ok);
-        assert!(rows(&gpu).iter().all(|r| r.1 != "preview"));
+        let expected = Line::Err(format!("error[mem offset]: {text}"));
+        assert_eq!(lines, [Line::Out("gpu 0: Sim".into()), expected]);
+        let (gpu, ok) = refused.json("-m 5");
+        assert!(!ok);
+        assert_eq!(rows(&gpu), [("mem_offset", "failed", &reason[..])]);
+        assert!(gpu.get("error").is_none() && gpu.get("warnings").is_none());
+        assert_eq!(refused.calls(), [""; 0]);
+
+        // Each command that is shown does what it says.
+        let commands: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("sudo nvoc "))
+            .map(|line| line.split_once("    ").unwrap())
+            .collect();
+        assert_eq!(commands.len(), if nvml_error.is_none() { 2 } else { 1 });
+        for (args, effect) in commands {
+            let sim = sim();
+            let (gpu, ok) = sim.json(args);
+            assert!(ok, "{gpu}");
+            let mhz = if effect.trim() == "+856MHz on every point, raises clocks" {
+                856
+            } else {
+                0
+            };
+            let state = sim.state.borrow();
+            assert_eq!((&state.points[..], state.nvml), (&[mhz; 4][..], mhz));
+        }
+    }
+}
+
+#[test]
+fn a_refusal_does_not_drop_the_other_options() {
+    let add = "Choose the core offset in the same command:
+    add -o 0      stock core clocks
+    add -o 856    +856MHz on every point, raises clocks\n";
+    let devices = "Choose the core offset in the same command. \
+                   It applies to every GPU that -d selects:\n    add -o 0      stock core clocks\n";
+    for (args, how) in [
+        ("-c 200,3000 -m 5", add),
+        ("-m 5 -p 100", add),
+        ("-m 5 --dry-run", add),
+        ("--experimental -x 0 -m 5", add),
+        ("-d 0 -m 5", devices),
+        ("-d all -c 200,3000 -m 5", devices),
+    ] {
+        let sim = Sim::new(&EDITED, 856);
+        let (lines, ok) = sim.run(args);
+        assert!(!ok);
+        let domain = if args.contains("-x") {
+            "experimental"
+        } else {
+            "mem offset"
+        };
+        let start = format!("error[{domain}]: {RAISES}\n  {how}");
+        assert!(
+            matches!(&lines[1], Line::Err(e) if e.starts_with(&start)),
+            "{lines:?}"
+        );
+        assert_eq!(sim.calls(), [""; 0]);
+        for mhz in [856, 0] {
+            let sim = Sim::new(&EDITED, 856);
+            assert!(sim.run(&format!("{args} -o {mhz}")).1);
+            let points = &sim.state.borrow().points;
+            assert_eq!(*points == [mhz; 4], !args.contains("--dry-run"));
+        }
+    }
+    // Negative values can be passed as they are shown.
+    let (lines, _) = Sim::new(&EDITED, 856).run("-m -5");
+    assert!(matches!(&lines[1], Line::Err(e) if e.contains("nvoc -o 0 -m -5  ")));
+    assert!(Sim::new(&EDITED, 856).run("-o 0 -m -5").1);
+}
+
+#[test]
+fn a_refused_offset_is_reported_and_nothing_is_written() {
+    for points in [EDITED, [0; 4]] {
+        // XBAR goes first with a value below 100, and last with one above it.
+        for (xbar, order) in [
+            ("", &["gpu_clocks", "mem_offset", "power_limit"][..]),
+            (
+                "--experimental -x 0",
+                &["xbar_offset", "gpu_clocks", "mem_offset", "power_limit"],
+            ),
+            (
+                "--experimental -x 200",
+                &["gpu_clocks", "mem_offset", "power_limit", "xbar_offset"],
+            ),
+        ] {
+            for dry_run in ["", "--dry-run"] {
+                if !xbar.is_empty() && !dry_run.is_empty() {
+                    continue; // See a_mixed_dry_run_uses_the_same_guard.
+                }
+                let args = format!("{xbar} -c 200,3000 -m 5 -p 100 {dry_run}");
+                let sim = Sim::new(&points, 856);
+                let (gpu, ok) = sim.json(&args);
+                assert!(!ok);
+                assert_eq!(sim.calls(), [""; 0], "{args}");
+                let rows = rows(&gpu);
+                assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), order);
+                for (setting, status, error) in rows {
+                    if setting == "mem_offset" {
+                        assert_eq!(status, "failed");
+                        assert!(error.starts_with(RAISES), "{error}");
+                    } else {
+                        assert_eq!((status, error), ("skipped", ""), "{args}");
+                    }
+                }
+                assert!(gpu.get("error").is_none() && gpu.get("warnings").is_none());
+            }
+        }
+    }
+}
+
+fn replaced(options: &str) -> String {
+    format!("{options} replaced your curve edits, apply the curve again")
+}
+
+fn would_replace(options: &str) -> String {
+    format!("{options} would replace your curve edits, apply the curve again")
+}
+
+const WOULD_BE_ZERO: &str =
+    "the core offset would be 0 while the clocks are set, and get its new value after that";
+
+#[test]
+fn an_edited_curve_is_replaced_with_a_warning() {
+    for (args, nvml, options, stored) in [
+        ("-o 900", 856, "-o", 900),
+        ("-o 500", 856, "-o", 500),
+        ("-o 0", 856, "-o", 0),
+        ("-o -50", 856, "-o", -50),
+        ("-o 856 -m 5", 856, "-o", 856),
+        ("-o 0 -m 5", 856, "-o", 0),
+        ("-m 5", 0, "-m", 0),
+        ("-m 5", -50, "-m", -50),
+        ("-p 100 -c 200,3000 -m 5", 0, "-m", 0),
+        ("-p 100 -c 200,3000 -o 900", 856, "-o", 900),
+    ] {
+        for xbar in ["", "--experimental -x 0", "--experimental -x 200"] {
+            let args = format!("{xbar} {args}");
+            let sim = Sim::new(&EDITED, nvml);
+            let (gpu, ok) = sim.json(&args);
+            assert!(ok, "{args}");
+            assert_eq!(gpu["warnings"], json!([replaced(options)]), "{args}");
+            assert_eq!(sim.state.borrow().points, [stored; 4]);
+
+            let (lines, ok) = Sim::new(&EDITED, nvml).run(&args);
+            assert!(ok);
+            let warning = Line::Err(format!("warning[curve]: {}", replaced(options)));
+            let at = lines.iter().position(|line| *line == warning).unwrap();
+            // The result of an XBAR write that goes last is shown after it.
+            let last = args.contains("-x 200") || args.contains("-x 0") && !args.contains("-c");
+            let after = if last { 2 } else { 1 };
+            assert_eq!(at, lines.len() - after, "after the writes");
+            assert_eq!(
+                lines.iter().filter(|l| matches!(l, Line::Err(_))).count(),
+                1
+            );
+        }
+        let sim = Sim::new(&EDITED, nvml);
+        let args = format!("{args} --dry-run");
+        let (gpu, ok) = sim.json(&args);
+        assert!(ok);
+        assert_eq!(gpu["warnings"], json!([would_replace(options)]), "{args}");
+        assert!(rows(&gpu).iter().all(|r| r.1 == "preview"));
+        let warning = format!("warning[curve]: {}", would_replace(options));
+        assert_eq!(sim.run(&args).0[1], Line::Err(warning));
+        assert_eq!(sim.calls(), [""; 0]);
+    }
+}
+
+#[test]
+fn an_unread_nvml_offset_does_not_stop_a_core_offset() {
+    let mut sim = Sim::new(&EDITED, 856);
+    sim.nvml_error = Some(NvmlError::Timeout);
+    let (gpu, ok) = sim.json("-c 200,3000 -o 900 -m 5");
+    assert!(ok);
+    assert_eq!(gpu["warnings"], json!([replaced("-o")]));
+}
+
+#[test]
+fn settings_that_leave_the_curve_alone_do_not_warn() {
+    for args in ["-c 200,3000", "-p 100", "--experimental -x 5"] {
+        for dry_run in [false, true] {
+            if dry_run && args.contains("-x") {
+                continue;
+            }
+            let args = if dry_run {
+                format!("{args} --dry-run")
+            } else {
+                args.to_owned()
+            };
+            let sim = Sim::new(&EDITED, 856);
+            let (gpu, ok) = sim.json(&args);
+            assert!(ok && gpu.get("warnings").is_none(), "{args}");
+            assert_eq!(sim.state.borrow().points, EDITED);
+        }
+    }
+}
+
+/// A write can report an error and still take effect, so the curve is read afterwards.
+#[test]
+fn the_edits_are_only_reported_as_replaced_if_the_curve_changed() {
+    use Failure::{Applied, Refused};
+    for (args, fail, warned) in [
+        ("-o 900 -m 5 -p 100", ("memory", Refused), true),
+        ("-o 900 -m 5 -p 100", ("power", Refused), true),
+        ("-c 200,3000 -o -50", ("lock", Refused), true),
+        ("-c 200,3000 -o 900", ("lock", Refused), false),
+        ("-c 200,3000 -o 500", ("lock", Refused), true),
+        ("-c 200,3000 -o 500", ("offset", Refused), false),
+        ("-c 200,3000 -o 500", ("offset", Applied), true),
+        ("-c 200,3000 -o 500", ("second offset", Refused), true),
+        ("-c 200,3000 -o 500", ("second offset", Applied), true),
+        ("-o 900 -m 5", ("offset", Refused), false),
+        ("-o 900 -m 5", ("offset", Applied), true),
+        ("-o 0", ("offset", Applied), true),
+        ("-m 5", ("memory", Refused), false),
+        ("-m 5", ("memory", Applied), true),
+        ("--experimental -x 200 -o 900", ("xbar", Refused), true),
+        ("--experimental -x 200 -o 900", ("offset", Applied), true),
+        (
+            "--experimental -c 200,3000 -x 0 -o 900",
+            ("xbar", Refused),
+            false,
+        ),
+    ] {
+        let mut sim = Sim::new(&EDITED, 0);
+        sim.fail = Some(fail);
+        let (gpu, ok) = sim.json(args);
+        assert!(!ok);
+        let option = if args.contains("-o") { "-o" } else { "-m" };
+        let expected = json!([replaced(option)]);
+        let context = format!("{args} {fail:?}");
+        assert_eq!(
+            gpu.get("warnings"),
+            warned.then_some(&expected),
+            "{context}"
+        );
+        assert_eq!(sim.state.borrow().points != EDITED, warned, "{context}");
+    }
+    // The same offset in every point already.
+    let sim = Sim::new(&[900; 4], 500);
+    let (gpu, ok) = sim.json("-o 900");
+    assert!(ok && gpu.get("warnings").is_none());
+}
+
+#[test]
+fn edits_that_cannot_be_read_back_may_have_been_replaced() {
+    for (args, option) in [
+        ("-o 900 -m 5", "-o"),
+        ("-o 0", "-o"),
+        ("-m 5", "-m"),
+        ("--experimental -x 200 -o 900", "-o"),
+    ] {
+        for fail in [None, Some(("offset", Failure::Refused))] {
+            let mut sim = Sim::new(&EDITED, 0);
+            sim.fail = fail;
+            sim.curve_lost = true;
+            let (gpu, _) = sim.json(args);
+            let expected = format!(
+                "{option} may have replaced your curve edits, curve offsets could not be \
+                 checked: RM control 0x2080902c failed: status=0x1f"
+            );
+            assert_eq!(gpu["warnings"], json!([expected]), "{args}");
+        }
+    }
+}
+
+#[test]
+fn clocks_and_offset_on_an_edited_curve_have_a_safe_order() {
+    let both = ["lock", "offset"];
+    let lower = ["offset", "lock"];
+    let zero = ["offset", "lock", "offset"];
+    let mixed = [300, 700, 500, -200];
+    for (points, nvml, mhz, calls) in [
+        (EDITED, 856, 900, &both[..]),
+        (EDITED, 856, 856, &both),
+        (EDITED, 0, 855, &zero),
+        (EDITED, 856, 1, &zero),
+        (EDITED, 856, 0, &lower),
+        (EDITED, 856, -50, &lower),
+        (mixed, 0, 700, &both),
+        (mixed, 0, 500, &zero),
+        (mixed, 856, 200, &zero),
+        ([700, 700, 500, 300], 0, 300, &lower),
+        ([700, 700, 500, 300], 0, 301, &zero),
+        ([900; 4], 0, 500, &lower),
+        ([-5, -5, -5, -300], 856, 100, &both),
+        ([-5, -5, -5, -300], 856, 0, &both),
+        ([0, 0, 856, 856], 856, 500, &lower),
+    ] {
+        for xbar in ["", "--experimental -x 100"] {
+            let args = format!("{xbar} -c 200,3000 -o {mhz} -m 5");
+            let sim = Sim::new(&points, nvml);
+            let (gpu, ok) = sim.json(&args);
+            assert!(ok);
+            let mut expected = calls.to_vec();
+            expected.push("memory");
+            assert_eq!(sim.calls(), expected, "{points:?} {args}");
+            let mut settings = vec!["gpu_clocks", "gpu_offset", "mem_offset"];
+            if calls == lower {
+                settings.swap(0, 1);
+            }
+            let rows = rows(&gpu);
+            let names: Vec<_> = rows.iter().map(|r| r.0).take(3).collect();
+            assert_eq!(names, settings);
+            if calls == zero {
+                let history = sim.history.borrow();
+                assert_eq!(history[0].1.points, [0; 4]);
+                assert_eq!(history[0].1.lock, Some(LOCK));
+            }
+            assert_eq!(sim.state.borrow().points, [mhz; 4]);
+        }
+        let without = format!("-o {mhz}");
+        let sim = Sim::new(&points, nvml);
+        assert!(sim.run(&without).1);
+        assert_eq!(sim.calls(), ["offset"]);
+
+        let sim = Sim::new(&points, nvml);
+        let (gpu, ok) = sim.json(&format!("-c 200,3000 {without} --dry-run"));
+        assert_eq!(sim.calls(), [""; 0]);
+        assert!(ok);
+        assert_eq!(rows(&gpu).len(), 2);
+        assert!(rows(&gpu).iter().all(|r| r.1 == "preview"));
+        let warnings = gpu["warnings"].as_array().unwrap();
+        assert_eq!(warnings.contains(&json!(WOULD_BE_ZERO)), calls == zero);
+    }
+}
+
+#[test]
+fn a_failure_after_the_first_offset_says_that_it_is_zero() {
+    let invalid = "invalid argument";
+    let now_zero = "invalid argument, after the core offset was set to 0";
+    let not_zeroed = "setting it to 0 first failed: invalid argument";
+    for xbar in ["", "--experimental -x 200"] {
+        for (fail, clocks, core, memory, points) in [
+            (
+                "offset",
+                ("skipped", ""),
+                ("failed", not_zeroed),
+                ("skipped", ""),
+                EDITED,
+            ),
+            (
+                "lock",
+                ("failed", now_zero),
+                ("skipped", ""),
+                ("skipped", ""),
+                [0; 4],
+            ),
+            (
+                "second offset",
+                ("applied", ""),
+                ("failed", now_zero),
+                ("skipped", ""),
+                [0; 4],
+            ),
+            (
+                "memory",
+                ("applied", ""),
+                ("applied", ""),
+                ("failed", invalid),
+                [500; 4],
+            ),
+        ] {
+            let args = format!("{xbar} -c 200,3000 -o 500 -m 5");
+            let run = |json| {
+                let mut sim = Sim::new(&EDITED, 856);
+                sim.fail = Some((fail, Failure::Refused));
+                let result = if json {
+                    Ok(sim.json(&args))
+                } else {
+                    Err(sim.run(&args))
+                };
+                assert_eq!(sim.state.borrow().points, points, "{fail}");
+                result
+            };
+            let (gpu, ok) = run(true).unwrap();
+            assert!(!ok);
+            let core_rows = rows(&gpu).iter().filter(|r| r.0 == "gpu_offset").count();
+            assert_eq!(core_rows, 1);
+            assert_eq!(
+                rows(&gpu)[..2].iter().map(|r| r.0).collect::<Vec<_>>(),
+                ["gpu_clocks", "gpu_offset"]
+            );
+            assert_eq!(row(&gpu, "gpu_clocks"), clocks);
+            assert_eq!(row(&gpu, "gpu_offset"), core);
+            assert_eq!(row(&gpu, "mem_offset"), memory);
+            assert!(gpu.get("error").is_none());
+
+            let (lines, ok) = run(false).unwrap_err();
+            assert!(!ok);
+            let failed = [clocks, core, memory].into_iter().find(|r| r.0 == "failed");
+            let Some(Line::Err(error)) = lines.last() else {
+                panic!("{lines:?}")
+            };
+            assert!(error.contains(failed.unwrap().1), "{error}");
+        }
     }
 }
 
 #[test]
 fn a_mixed_dry_run_uses_the_same_guard() {
-    for (points, args, expected) in [
+    for (points, args, expected, warnings) in [
         (
             EDITED,
             "-x 0 -c 200,3000 -m 5",
-            [
+            &[
                 ("xbar_offset", "skipped"),
                 ("gpu_clocks", "skipped"),
                 ("mem_offset", "failed"),
-            ],
+            ][..],
+            vec![],
         ),
         (
             [0, 0, 856, 856],
             "-x 0 -c 200,3000 -m 5",
-            [
+            &[
                 ("xbar_offset", "preview"),
                 ("gpu_clocks", "preview"),
                 ("mem_offset", "preview"),
             ],
+            vec!["points up to 790mV store 0 and may be overwritten".to_owned()],
+        ),
+        (
+            EDITED,
+            "-x 0 -c 200,3000 -o 500",
+            &[
+                ("xbar_offset", "preview"),
+                ("gpu_clocks", "preview"),
+                ("gpu_offset", "preview"),
+            ],
+            vec![would_replace("-o"), WOULD_BE_ZERO.into()],
+        ),
+        (
+            EDITED,
+            "-x 0 -c 200,3000 -o 0 -m 5",
+            &[
+                ("xbar_offset", "preview"),
+                ("gpu_offset", "preview"),
+                ("gpu_clocks", "preview"),
+                ("mem_offset", "preview"),
+            ],
+            vec![would_replace("-o")],
+        ),
+        (
+            EDITED,
+            "-x 0 -c 200,3000",
+            &[("xbar_offset", "preview"), ("gpu_clocks", "preview")],
+            vec![],
         ),
     ] {
         let args = format!("nvoc --experimental {args} --dry-run --json");
@@ -401,9 +821,8 @@ fn a_mixed_dry_run_uses_the_same_guard() {
         let gpu = &document["gpus"][0];
         let actual: Vec<_> = rows(gpu).iter().map(|r| (r.0, r.1)).collect();
         assert_eq!(actual, expected);
-        let warnings = gpu.get("warnings");
-        let low = json!(["points up to 790mV store 0 and may be overwritten"]);
-        assert_eq!(warnings, (points != EDITED).then_some(&low));
+        let expected = (!warnings.is_empty()).then(|| json!(warnings));
+        assert_eq!(gpu.get("warnings"), expected.as_ref());
     }
 }
 
@@ -430,7 +849,7 @@ fn zero_offset_over_edits_is_read_back() {
         let sim = Sim::new(&EDITED, 0);
         let (gpu, ok) = sim.json(args);
         assert!(ok);
-        assert!(gpu.get("warnings").is_none(), "{args}");
+        assert_eq!(gpu["warnings"].as_array().unwrap().len(), 1, "{args}");
         assert_eq!(sim.state.borrow().points, [0; 4]);
 
         let mut sim = Sim::new(&EDITED, 0);
@@ -443,7 +862,7 @@ fn zero_offset_over_edits_is_read_back() {
 
         sim = Sim::new(&EDITED, 0);
         sim.fail = Some(("offset", Failure::Applied));
-        assert!(sim.json(args).0.get("warnings").is_none(), "cleared anyway");
+        assert_eq!(sim.json(args).0["warnings"], json!([replaced("-o")]));
     }
 }
 
@@ -585,7 +1004,8 @@ fn a_stuck_offset_has_a_way_out() {
         sim.fail = Some(("offset", Failure::Refused));
         let (gpu, _) = sim.json(args);
         assert_eq!(sim.state.borrow().lock, Some(LOCK));
-        let next = "run `sudo nvoc curve --experimental --reset`, then `sudo nvoc reset`, ";
+        let next = "run `sudo nvoc curve --experimental --reset`, then `sudo nvoc reset`, \
+                    both with this version of nvoc or newer, ";
         let error = gpu["error"].as_str().unwrap();
         assert!(error.contains(next), "{error}");
         // What the first of these does.
@@ -717,10 +1137,11 @@ fn two_errors_of_a_gpu_are_joined() {
     assert_eq!(one.text(), "offsets remain");
 }
 
-const STEPS: [&str; 8] = [
+const STEPS: [&str; 9] = [
     "xbar",
     "curve",
     "offset",
+    "second offset",
     "memory",
     "lock",
     "unlock",
@@ -741,7 +1162,7 @@ const UNSUPPORTED: Option<u32> = Some(0x56);
 #[test]
 fn an_apply_never_has_an_offset_without_its_clock_lock() {
     const NEW: (u32, u32) = (200, 3000);
-    let mut runs = 0;
+    let (mut runs, mut three_writes) = (0, 0);
     // The points, NVML's offset, and whether NVML alone gives the right order.
     for (points, nvml, nvml_is_enough) in [
         ([856; 4], 856, true),
@@ -751,6 +1172,10 @@ fn an_apply_never_has_an_offset_without_its_clock_lock() {
         (EDITED, 0, false),
         ([0; 4], 856, false),
         ([-5, -5, -5, -300], 856, false),
+        ([-5, -5, -5, -300], -100, false),
+        ([300, 700, 495, -200], 856, false),
+        ([300, 700, 495, -200], 0, false),
+        ([900; 4], 300, false),
     ] {
         for status in [READABLE, UNSUPPORTED, UNREADABLE] {
             if status != READABLE && !nvml_is_enough {
@@ -777,8 +1202,11 @@ fn an_apply_never_has_an_offset_without_its_clock_lock() {
                         let mut sim = Sim::new(&points, nvml);
                         sim.curve_status = status;
                         sim.fail = fail;
+                        let edited = sim.curve_state() == guard::State::Edited;
                         sim.run(&args);
                         runs += 1;
+                        let offsets = sim.calls().into_iter().filter(|c| c == "offset");
+                        three_writes += usize::from(fail.is_none() && offsets.count() == 2);
                         let old = points.into_iter().max().unwrap();
                         let new = offset.unwrap_or(old);
                         // Without -c, the lock that is there is the one for the new offsets.
@@ -798,13 +1226,29 @@ fn an_apply_never_has_an_offset_without_its_clock_lock() {
                                 now <= highest && state.xbar <= highest_xbar,
                                 "{points:?} {nvml} {status:?} {args} {fail:?}: {step} {state:?}"
                             );
+                            if !edited {
+                                continue; // Low points at 0 may rise, and others are uniform.
+                            }
+                            // The old lock is only safe for the old offsets, or for stock.
+                            for (now, old) in state.points.iter().zip(points) {
+                                let new = match (clocks, state.lock) {
+                                    (true, Some(LOCK)) => old,
+                                    _ => offset.unwrap_or(old).max(old),
+                                };
+                                assert!(
+                                    *now <= new.max(0),
+                                    "{points:?} {nvml} {args} {fail:?}: {step} {state:?}"
+                                );
+                            }
                         }
                     }
                 }
             }
         }
     }
-    assert_eq!(runs, 15 * 5 * 12 * 17);
+    assert_eq!(runs, 19 * 5 * 12 * 19);
+    // Four curves, with and without -m, three XBAR variants.
+    assert_eq!(three_writes, 4 * 2 * 3);
 }
 
 #[test]
